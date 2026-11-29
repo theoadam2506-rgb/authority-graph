@@ -31,12 +31,14 @@ function start(mode: "redeem" | "hold", schema: string, id: string): { child: Ch
     }
   });
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  // `exit` can fire before the child's stderr has been read: the diagnostic is taken at `close`, with the exit code or signal.
+  const closed = new Promise<string>((resolve) => child.once("close", (code, signal) => resolve(`exit code ${String(code)}${signal ? ` signal ${signal}` : ""}; stderr: ${stderr.slice(0, 800) || "(empty)"}`)));
   const waitFor = (prefix: string): Promise<string> =>
     new Promise((resolve, reject) => {
       const seen = lines.find((l) => l.startsWith(prefix));
       if (seen !== undefined) return resolve(seen);
       waiters.push({ prefix, resolve });
-      child.once("exit", () => reject(new Error(`worker exited before "${prefix}": ${stderr.slice(0, 500)}`)));
+      void closed.then((why) => reject(new Error(`worker exited before "${prefix}": ${why}`)));
     });
   return { child, lines, waitFor, exited };
 }
