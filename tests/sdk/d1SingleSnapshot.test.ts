@@ -301,7 +301,7 @@ d("D1 single snapshot on PostgreSQL 16", () => {
 
   it("a stuck lock holder: D1 waits for as long as it holds the lock; with a lock_timeout on the session the call fails fast as UNAVAILABLE, writes nothing, and the pool serves the next call", { timeout: 60_000 }, async () => {
     const { iso } = await fresh("d1stuck");
-    const bounded = new Pool({ connectionString: TEST_DATABASE_URL, options: `-c search_path=${iso.schema} -c lock_timeout=600` });
+    const bounded = new Pool({ connectionString: TEST_DATABASE_URL, max: 4, options: `-c search_path=${iso.schema} -c lock_timeout=600` });
     bounded.on("error", () => undefined);
     setMode("single");
     const a = createAuthority({ backend: postgresBackend(bounded), clock, enforcementPointId: "ep" });
@@ -368,7 +368,7 @@ d("D1 single snapshot on PostgreSQL 16", () => {
   /** A pool whose sessions default to REPEATABLE READ: a bare BEGIN would take its snapshot at the lock statement, before the wait ends. */
   async function repeatableReadFixture(label: string) {
     const f = await fresh(label, 50);
-    const rr = new Pool({ connectionString: TEST_DATABASE_URL, options: `-c search_path=${f.iso.schema} -c default_transaction_isolation=repeatable\\ read` });
+    const rr = new Pool({ connectionString: TEST_DATABASE_URL, max: 4, options: `-c search_path=${f.iso.schema} -c default_transaction_isolation=repeatable\\ read` });
     rr.on("error", () => undefined);
     return { ...f, rr };
   }
