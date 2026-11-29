@@ -5,7 +5,7 @@
  * takes its snapshot at the lock statement, BEFORE the wait for the lock ends. They cover the three writers (append, issue, redemption), a revocation and an approval committed
  * while a call waits for the lock, concurrent callers, and interrupted transactions. Skipped (with a warning) without a reachable database; mandatory in the PostgreSQL CI job.
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { createAuthority, createEventBuilders, postgresBackend, type Authority, type ToolCall } from "../../src/sdk/index.js";
 import { BEGIN_READ_COMMITTED } from "../../src/storage/postgresEventStore.js";
@@ -17,7 +17,10 @@ if (!available) console.warn("[postgresIsolation.test.ts] TEST_DATABASE_URL is n
 const d = available ? describe : describe.skip;
 const open: IsolatedSchema[] = [];
 const extra: Pool[] = [];
-afterAll(async () => { for (const p of extra) await p.end().catch(() => undefined); for (const i of open) await i.drop().catch(() => undefined); });
+// Close what a test opened as soon as it is over: an idle pool keeps its connections for 10 s, and the files of the PostgreSQL job run in parallel against a server limited to 100 connections.
+async function closeEverything(): Promise<void> { for (const p of extra.splice(0)) await p.end().catch(() => undefined); for (const i of open.splice(0)) await i.drop().catch(() => undefined); }
+afterEach(closeEverything);
+afterAll(closeEverything);
 
 const clock = { now: () => "2026-06-01T09:00:00.000Z" };
 const CAP = { resource: "r", action: "x" };
