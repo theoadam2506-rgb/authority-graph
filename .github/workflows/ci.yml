@@ -138,6 +138,13 @@ jobs:
           tests/engine/b1Backends.test.ts
           tests/storage/postgresIsolation.test.ts
           tests/sdk/d1SingleSnapshot.test.ts
+          tests/coordinator/transitions.test.ts
+          tests/coordinator/schemaGuards.test.ts
+          tests/coordinator/outbox.test.ts
+          tests/coordinator/fencing.test.ts
+          tests/coordinator/commitLoss.test.ts
+          tests/coordinator/processes.test.ts
+          tests/coordinator/isolation.test.ts
           --reporter=default
           --reporter=json
           --outputFile.json=vitest-postgres.json
@@ -159,6 +166,10 @@ jobs:
 
       - name: D1 mutation check (every mutant must be killed)
         run: scripts/d1-mutation-check.sh
+
+      # Durable coordinator (src/coordinator): store, approval policy and SQL guards, each mutated; every mutant must be killed by tests/coordinator. Needs a role that may CREATE ROLE (CI connects as the container superuser).
+      - name: Coordinator mutation check (every mutant must be killed)
+        run: scripts/coordinator-mutation-check.sh
 
       - name: Upload the Vitest JSON report
         if: ${{ !cancelled() }}

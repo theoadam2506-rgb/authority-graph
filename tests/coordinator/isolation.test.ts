@@ -1,0 +1,66 @@
+/**
+ * (1) Every coordinator transaction is explicitly READ COMMITTED, even on a pool whose sessions default to REPEATABLE READ (the same rule as the event stores:
+ *     docs/v1/PG_TRANSACTION_ISOLATION.md). Under REPEATABLE READ the row-lock + conditional-update protocol would raise serialization failures instead of waiting.
+ * (2) Module boundary: src/coordinator imports nothing from the SDK, the engine or the domain; nothing outside src/coordinator imports it; the public SDK entry point
+ *     does not mention it. The engine and the SDK are untouched by this module.
+ */
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Pool } from "pg";
+import { Pool as PgPool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { BEGIN_READ_COMMITTED } from "../../src/storage/postgresEventStore.js";
+import { TEST_POOL_MAX, trackPool } from "../storage/pgTestSchema.js";
+import { approvedRun, coordinatorHarness, databaseAvailable, type CoordinatorHarness } from "./harness.js";
+
+const available = await databaseAvailable();
+
+describe.skipIf(!available)("explicit READ COMMITTED", () => {
+  let h: CoordinatorHarness;
+  beforeAll(async () => { h = await coordinatorHarness("iso"); });
+  afterAll(async () => { await h?.close(); });
+
+  it("every transaction the coordinator opens is READ COMMITTED, whatever the session default, and concurrent decisions do not hit serialization failures", async () => {
+    const rr = trackPool(new PgPool({ connectionString: h.workerUrl, max: TEST_POOL_MAX, options: "-c default_transaction_isolation=repeatable\\ read" }));
+    try {
+      const probe = await rr.connect(); await probe.query("BEGIN"); expect((await probe.query("SHOW transaction_isolation")).rows[0].transaction_isolation).toBe("repeatable read"); await probe.query("ROLLBACK"); probe.release();
+      const begins: string[] = [];
+      const recording = new Proxy(rr, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/^\s*BEGIN/.test(text)) begins.push(text.trim()); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
+      const store = h.newStore(recording);
+      const r = "iso-1";
+      await store.createRun(r);
+      await store.requestApproval({ runId: r, sensitivity: "ORDINARY", requiredApprovals: 2 });
+      const results = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => store.recordDecision({ runId: r, decisionId: `d${i}`, kind: "APPROVE", reviewerId: `rev${i}` })));
+      expect(results.filter((x) => x.status === "rejected")).toEqual([]);
+      const c = await store.claimRun({ runId: r, workerId: "w", leaseMs: 60_000 });
+      await store.completeDecision({ runId: r, workerId: "w", fencingEpoch: c.fencingEpoch });
+      expect(begins.length).toBeGreaterThan(10);
+      expect(new Set(begins)).toEqual(new Set([BEGIN_READ_COMMITTED]));
+    } finally { await rr.end(); }
+    void approvedRun;
+  });
+});
+
+describe("module boundary", () => {
+  const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+  const walk = (dir: string): string[] => readdirSync(dir).flatMap((f) => { const p = path.join(dir, f); return statSync(p).isDirectory() ? walk(p) : p.endsWith(".ts") ? [p] : []; });
+  const imports = (file: string): string[] => [...readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map((m) => m[1]!);
+
+  it("src/coordinator imports only itself, pg, node:*, and the three transaction helpers of the PostgreSQL event store", () => {
+    for (const file of walk(path.join(ROOT, "src/coordinator"))) {
+      for (const spec of imports(file)) {
+        if (spec.startsWith("./") || spec === "pg" || spec.startsWith("node:")) continue;
+        expect(spec, `${path.relative(ROOT, file)}`).toBe("../storage/postgresEventStore.js");
+      }
+    }
+  });
+  it("nothing outside src/coordinator (and its tests) imports the module: the engine, the storage layer, the SDK and the public entry points are unchanged", () => {
+    for (const file of walk(path.join(ROOT, "src"))) {
+      if (file.includes(`${path.sep}coordinator${path.sep}`)) continue;
+      expect(readFileSync(file, "utf8"), path.relative(ROOT, file)).not.toMatch(/coordinator/i);
+    }
+    const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { exports?: Record<string, unknown>; files?: string[] };
+    expect(JSON.stringify(pkg.exports ?? {})).not.toMatch(/coordinator/);
+  });
+});
