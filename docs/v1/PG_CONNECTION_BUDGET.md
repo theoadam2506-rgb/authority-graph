@@ -29,12 +29,12 @@ Measured on the same machine, PostgreSQL 16, 4 cores:
 The legitimate peak is about 33, i.e. 2.4 times under the limit: **no false failure in 8 runs**. The gate itself was checked in both directions: with 52 foreign connections held on the server, a run whose 141 tests all pass **fails** (peak 84 > 80, exit code 1); without them it passes.
 
 ## Concurrency is not weakened (lock-removal mutants)
-For each writer (`append`, `issue`, `redeem`) the acquisition of the advisory lock was removed, and the concurrency-relevant PostgreSQL files were run, on the suite before the budget and with it:
+For each writer (`append`, `issue`, `redeem`) the acquisition of the advisory lock was removed, and the concurrency-relevant PostgreSQL files (redemption transaction, redemption contract, one-ticket-per-action, `authority.postgres`, O2) were run on `main` (`f2c2e39`) and with the budget:
 
-| mutant: lock not taken in | tests failing before the budget | with the budget | in common |
+| mutant: lock not taken in | tests failing on `main` | with the budget | in common |
 |---|---|---|---|
-| `append` | 13 | 12 | 11 (the 2 only before and the 1 only after are schema-check and `revocation between authorize and redeem` tests whose outcome depends on the interleaving the mutant produces) |
-| `issue` | 4 | 4 | the same 4 |
-| `redeem` | 5 | 5 | the same 5 |
+| `append` | 11 | 12 | 11 (the budget adds one: an interleaving-dependent test) |
+| `issue` | 3 | 4 | 3 |
+| `redeem` | 5 | 5 | 5 |
 
-All three mutants are killed in both cases: a cap on connections does not make the suite blind to a missing lock.
+All three mutants are killed in both cases and **no test that detected a defect on `main` stopped detecting it**: a cap on connections does not make the suite blind to a missing lock.
