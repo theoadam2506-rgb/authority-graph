@@ -10,7 +10,7 @@ import type { RedeemCapabilityCommand } from "../../src/domain/capabilityCommand
 import { PostgresCapabilityIssuanceTransaction } from "../../src/storage/postgresCapabilityIssuanceTransaction.js";
 import { PostgresCapabilityRedemptionTransaction, type PostgresRedemptionOptions } from "../../src/storage/postgresCapabilityRedemptionTransaction.js";
 import { PostgresEventStore } from "../../src/storage/postgresEventStore.js";
-import { isolatedSchema, type IsolatedSchema } from "../storage/pgTestSchema.js";
+import { TEST_POOL_MAX, isolatedSchema, trackPool, type IsolatedSchema } from "../storage/pgTestSchema.js";
 import { EUR, PURCHASE_ORDER_CREATE, THEO, actionRequest, revokeDelegation, rootDelegation } from "../fixtures/scenarios.js";
 import { AGENT, EP, PARAMS, T, auth } from "./harness.js";
 
@@ -35,7 +35,7 @@ export interface PgHarness {
   readonly issuance: PostgresCapabilityIssuanceTransaction;
   readonly redemption: PostgresCapabilityRedemptionTransaction;
   /** A new pool over the same schema: another connection set, as another process would have. */
-  /** `max`: the pool's connection limit (default 10). Tests that fan out many callers pass a small one: all PostgreSQL files run in parallel against one server (default max_connections = 100). */
+  /** `max`: the pool's connection limit (default TEST_POOL_MAX = 4). A test that needs more says so, with a reason: all PostgreSQL files run in parallel against one server (default max_connections = 100). */
   newPool(max?: number): Pool;
   newRedemption(pool?: Pool, options?: PostgresRedemptionOptions): PostgresCapabilityRedemptionTransaction;
   issue(at: Iso8601, key?: string): Promise<CapabilityId>;
@@ -71,8 +71,8 @@ export async function pgHarness(options: PgHarnessOptions = {}): Promise<PgHarne
 
   let counter = 0;
   let ticketsIssued = 0;
-  const newPool = (max?: number): Pool => {
-    const p = new Pool({ connectionString: iso.connectionString, ...(max !== undefined ? { max } : {}), options: `-c search_path=${iso.schema}` });
+  const newPool = (max: number = TEST_POOL_MAX): Pool => {
+    const p = trackPool(new Pool({ connectionString: iso.connectionString, max, options: `-c search_path=${iso.schema}` }));
     p.on("error", () => undefined);
     extraPools.push(p);
     return p;

@@ -17,7 +17,7 @@ import { PostgresEventStore } from "../../src/storage/postgresEventStore.js";
 import { PostgresCapabilityIssuanceTransaction } from "../../src/storage/postgresCapabilityIssuanceTransaction.js";
 import { PostgresCapabilityRedemptionTransaction } from "../../src/storage/postgresCapabilityRedemptionTransaction.js";
 import { databaseAvailable, TEST_DATABASE_URL } from "../redemption/pgHarness.js";
-import { isolatedSchema, type IsolatedSchema } from "../storage/pgTestSchema.js";
+import { TEST_POOL_MAX, isolatedSchema, trackPool, type IsolatedSchema } from "../storage/pgTestSchema.js";
 import { AGENT_A, EUR, PURCHASE_ORDER_CREATE, THEO, approvalGrant, approvalRequest, revokeDelegation, rootDelegation } from "../fixtures/scenarios.js";
 import { call, faulty, testClock } from "./harness.js";
 
@@ -38,7 +38,7 @@ async function pgSetup(label: string) {
   const clock = testClock();
   const authority = createAuthority({ backend: postgresBackend(iso.pool), clock, enforcementPointId: "ep-1" });
   const newPool = () => {
-    const p = new Pool({ connectionString: iso.connectionString, options: `-c search_path=${iso.schema}` });
+    const p = trackPool(new Pool({ connectionString: iso.connectionString, max: TEST_POOL_MAX, options: `-c search_path=${iso.schema}` }));
     p.on("error", () => undefined);
     extraPools.push(p);
     return p;

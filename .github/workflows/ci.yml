@@ -115,7 +115,12 @@ jobs:
       # Each file runs in its own schema (tests/storage/pgTestSchema.ts, issue #13),
       # so the files may run in parallel. The boundary test creates roles, which
       # are cluster-wide; CI connects as the container's superuser for that reason.
+      # PG_PEAK_LIMIT: the job FAILS if the run reaches more than 80 simultaneous connections to the database (server max_connections = 100):
+      # tests/support/pgConnectionPeak.ts samples pg_stat_activity and writes pg-connection-peak.json. See docs/v1/PG_CONNECTION_BUDGET.md.
       - name: Run the PostgreSQL tests
+        env:
+          PG_PEAK_LIMIT: "80"
+          PG_PEAK_REPORT: pg-connection-peak.json
         run: >-
           npx vitest run
           tests/storage/postgresEventStore.test.ts
@@ -151,7 +156,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: vitest-postgres-report
-          path: vitest-postgres.json
+          path: |
+            vitest-postgres.json
+            pg-connection-peak.json
           if-no-files-found: warn
 
   # Experimental example (architecture A of the OpenAI Agents SDK integration): an isolated package with its own

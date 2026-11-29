@@ -3,3 +3,4 @@ coverage/
 dist/
 .sdk-package/
 *.tgz
+pg-connection-peak.json
