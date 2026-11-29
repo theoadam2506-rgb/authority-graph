@@ -12,6 +12,8 @@ import { InMemoryEventStore, type EventSource } from "../storage/eventStore.js";
 import { PostgresCapabilityIssuanceTransaction } from "../storage/postgresCapabilityIssuanceTransaction.js";
 import { PostgresCapabilityRedemptionTransaction } from "../storage/postgresCapabilityRedemptionTransaction.js";
 import { PostgresEventStore } from "../storage/postgresEventStore.js";
+import { PostgresSingleSnapshotAuthorization } from "../storage/postgresSingleSnapshot.js";
+import { attachSingleSnapshot, notifySingleSnapshot } from "./internal.js";
 
 export interface BackendParts {
   readonly store: EventSource;
@@ -37,11 +39,10 @@ export function memoryBackend(): Backend {
 export function postgresBackend(pool: Pool): Backend {
   return {
     build(ingestionClock) {
-      return {
-        store: new PostgresEventStore(pool, ingestionClock),
-        issuance: new PostgresCapabilityIssuanceTransaction(pool),
-        redemption: new PostgresCapabilityRedemptionTransaction(pool),
-      };
+      const store = new PostgresEventStore(pool, ingestionClock);
+      const issuance = new PostgresCapabilityIssuanceTransaction(pool);
+      // D1 prototype: attached through a WeakMap (./internal.ts), not as a member of BackendParts: the public types are unchanged.
+      return attachSingleSnapshot({ store, issuance, redemption: new PostgresCapabilityRedemptionTransaction(pool) }, new PostgresSingleSnapshotAuthorization(pool, store, issuance, notifySingleSnapshot));
     },
   };
 }
