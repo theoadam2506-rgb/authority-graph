@@ -56,6 +56,7 @@ import { selectInvokedGrant } from "../engine/grantValidation.js";
 import { validateRedemptionEvent } from "../engine/redeemCapability.js";
 import { RedemptionSchemaError } from "../storage/postgresCapabilityRedemptionTransaction.js";
 import type { Backend, BackendParts } from "./backend.js";
+import { authorizeSnapshotMode, singleSnapshotOf } from "./internal.js";
 import { ClockError, readClock, type TrustedClock } from "./clock.js";
 import {
   AuthorityConfigError,
@@ -241,6 +242,8 @@ export function createAuthority(config: AuthorityConfig): Authority {
     throw new AuthorityConfigError(`capabilityTtlMs must be an integer between ${MIN_TTL_MS} and ${MAX_TTL_MS}`);
   }
 
+  authorizeSnapshotMode(); // fail fast on an invalid AUTHORITY_AUTHORIZE_SNAPSHOT
+
   const clock = config.clock;
   const newId = config.newId ?? (() => `cap-${randomUUID()}`);
   const enforcementPoint = toEnforcementPointId(config.enforcementPointId);
@@ -357,7 +360,7 @@ export function createAuthority(config: AuthorityConfig): Authority {
    * D1 PROTOTYPE (AUTHORITY_AUTHORIZE_SNAPSHOT=single, PostgreSQL only, off by default): the same three steps as `authorize` — ensure the request,
    * read-only pre-check, issuance — inside ONE transaction, under ONE advisory lock, on ONE journal read. See docs/v1/D1_SINGLE_SNAPSHOT.md.
    */
-  async function authorizeSingleSnapshot(normalized: NormalizedCall, singleSnapshot: NonNullable<BackendParts["singleSnapshot"]>): Promise<AuthorizeResult> {
+  async function authorizeSingleSnapshot(normalized: NormalizedCall, singleSnapshot: NonNullable<ReturnType<typeof singleSnapshotOf>>): Promise<AuthorizeResult> {
     const atRequest = readClock(clock);
     return singleSnapshot.run(async (locked) => {
       const existing = findRequest(locked.journal(), normalized.actionId);
@@ -384,9 +387,11 @@ export function createAuthority(config: AuthorityConfig): Authority {
 
   async function authorize(call: ToolCall): Promise<AuthorizeResult> {
     const normalized = normalize(call);
+    const snapshotMode = authorizeSnapshotMode(); // a misconfiguration is thrown to the caller, like an invalid input: never turned into UNAVAILABLE or ignored
+    const singleSnapshot = singleSnapshotOf(parts);
     try {
-      if (process.env["AUTHORITY_AUTHORIZE_SNAPSHOT"] === "single" && parts.singleSnapshot !== undefined) {
-        return await authorizeSingleSnapshot(normalized, parts.singleSnapshot);
+      if (snapshotMode === "single" && singleSnapshot !== undefined) {
+        return await authorizeSingleSnapshot(normalized, singleSnapshot);
       }
       const requested = await ensureRequested(normalized, readClock(clock));
       if ("refusal" in requested) return requested.refusal;

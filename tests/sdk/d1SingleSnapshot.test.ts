@@ -432,4 +432,26 @@ d("D1 single snapshot on PostgreSQL 16", () => {
     expect(uncaught).toHaveLength(0);
     await one.end(); await drop(iso);
   });
+
+  it("I32 on the single-snapshot path: the same action asked concurrently from two enforcement points, over separate pools, gives exactly one request and one ticket, in both protocols", { timeout: 60_000 }, async () => {
+    const out: Record<Mode, { statuses: string[]; tickets: number; requests: number }> = {} as any;
+    for (const mode of ["sequential", "single"] as Mode[]) {
+      const { iso } = await fresh(`d1i32-${mode}`, 50);
+      setMode(mode);
+      const pools = [1, 2, 3].map(() => { const p = new Pool({ connectionString: TEST_DATABASE_URL, max: 3, options: `-c search_path=${iso.schema}` }); p.on("error", () => undefined); return p; });
+      const authorities = pools.flatMap((p, i) => [createAuthority({ backend: postgresBackend(p), clock, enforcementPointId: `ep${i}` }), createAuthority({ backend: postgresBackend(p), clock, enforcementPointId: `ep${i}b` })]);
+      const rs: any[] = await Promise.all(authorities.flatMap((a) => [a.authorize(call("z1", 3)), a.authorize(call("z1", 3))]));
+      const j = (await iso.pool.query("SELECT event_type FROM authority_events")).rows.map((r) => r.event_type as string);
+      out[mode] = { statuses: rs.map((r) => r.status + (r.reason ? ":" + r.reason : "")).sort(), tickets: j.filter((t) => t === "CAPABILITY_ISSUED").length, requests: j.filter((t) => t === "ACTION_REQUESTED").length };
+      for (const p of pools) await p.end();
+      await drop(iso);
+    }
+    expect(out.single.tickets).toBe(1);
+    expect(out.single.requests).toBe(1);
+    expect(out.sequential.tickets).toBe(1);
+    expect(out.sequential.requests).toBe(1);
+    // every call is answered with an authorization of THAT one ticket or with the idempotency refusal of another enforcement point's key
+    for (const mode of ["sequential", "single"] as Mode[]) for (const s of out[mode].statuses) expect(["AUTHORIZED", "DENIED:IDEMPOTENCY_CONFLICT"], `${mode}: ${s}`).toContain(s);
+    expect(out.single.statuses).toEqual(out.sequential.statuses);
+  });
 });

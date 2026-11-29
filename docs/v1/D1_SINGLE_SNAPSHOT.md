@@ -3,6 +3,14 @@
 Status: **study prototype, stacked on the explicit-isolation fix (PR #47).** Off by default: selected with `AUTHORITY_AUTHORIZE_SNAPSHOT=single`, PostgreSQL only, no public API change, no SPEC change, no new trust assumption,
 no cache. The sequential protocol stays the default and is untouched in behaviour. Decision pending the owner.
 
+## 0. Configuration and public surface
+* **Selection**: `AUTHORITY_AUTHORIZE_SNAPSHOT` = unset / empty / `sequential` (default, today's protocol) or `single`. **Any other value is a configuration error** (`AuthorityConfigError`, thrown by `createAuthority` and again by
+  `authorize()` if the variable changes afterwards): a typo such as `Single` or `singel` can never leave the default protocol in place unnoticed. With the in-memory backend `single` is accepted and has no effect (there is no lock to take).
+* **No public type change.** The prototype is attached to the parts a backend builds through a `WeakMap` in `src/sdk/internal.ts`, not as a member of `BackendParts`, and its timing hook lives there too. Verified two ways:
+  `tests/sdk/publicTypeSurface.test.ts` emits the declarations and fails if anything reachable from `index.d.ts` mentions the prototype (it fails on the previous version, which put `singleSnapshot?` on `BackendParts`), and a build of the
+  SDK package shows every declaration file of the public surface (`index`, `authority`, `backend`, `types`, `clock`, `events`) byte-identical to `main`. New files only in `dist/` and unreachable through the package `exports`:
+  `sdk/internal.d.ts`, `storage/singleSnapshot.d.ts`, `storage/postgresSingleSnapshot.d.ts`.
+
 ## 1. What changes
 A new action used to cost four journal reads and three transactions' worth of statements (15 statements, two lock sections):
 
