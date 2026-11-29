@@ -10,7 +10,7 @@
  * owner can still modify the journal. Nothing here claims otherwise.
  */
 import { Pool, type PoolClient } from "pg";
-import { isolatedSchema } from "./pgTestSchema.js";
+import { TEST_POOL_MAX, isolatedSchema, trackPool } from "./pgTestSchema.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -76,7 +76,7 @@ async function rolledBack(owner: Pool, fn: (client: PoolClient) => Promise<void>
 
 describe.skipIf(!databaseAvailable)("P2A — PostgreSQL append-only role boundary", () => {
   const owner = iso.pool;
-  const app = new Pool({ connectionString: loginUrl(), options: SEARCH_PATH_OPTIONS });
+  const app = trackPool(new Pool({ connectionString: loginUrl(), max: TEST_POOL_MAX, options: SEARCH_PATH_OPTIONS }));
   const violations = async (role: string): Promise<string[]> => (await owner.query<{ violation: string }>(CHECK_SQL, [role])).rows.map((r) => r.violation);
   const expectDenied = (promise: Promise<unknown>): Promise<void> => expect(promise).rejects.toMatchObject({ code: "42501" });
 
@@ -312,7 +312,7 @@ describe.skipIf(!databaseAvailable)("P2A — PostgreSQL append-only role boundar
   it("the check detects privileges reachable only through SET ROLE from a NOINHERIT login role", async () => {
     const setLogin = "p2a_set_login";
     const setGroup = "p2a_set_group";
-    const noInheritApp = new Pool({ connectionString: loginUrl().replace(LOGIN_ROLE, setLogin), options: SEARCH_PATH_OPTIONS });
+    const noInheritApp = trackPool(new Pool({ connectionString: loginUrl().replace(LOGIN_ROLE, setLogin), max: TEST_POOL_MAX, options: SEARCH_PATH_OPTIONS }));
     try {
       await owner.query(`DROP ROLE IF EXISTS ${setLogin}`);
       await owner.query(`DROP ROLE IF EXISTS ${setGroup}`);
