@@ -114,9 +114,15 @@ d("coordinator across real OS processes", () => {
     await awaitingRun(h, r);
     const doomed = start(h, "midwrite", r, "doomed");
     await doomed.waitFor("MIDWRITE");
-    const blocked = h.store.recordDecision({ runId: r, decisionId: "real", kind: "APPROVE", reviewerId: "alice" }); // queues behind the row lock
-    const pending = await Promise.race([blocked.then(() => "done"), new Promise((resolve) => setTimeout(() => resolve("blocked"), 700))]);
-    expect(pending, "the second decision must wait for the first transaction").toBe("blocked");
+    let finished = false;
+    const blocked = h.store.recordDecision({ runId: r, decisionId: "real", kind: "APPROVE", reviewerId: "alice" }).finally(() => { finished = true; }); // queues behind the row lock
+    for (let i = 0; i < 200; i++) { // wait until the SERVER says that backend waits for a lock (no sleeping on a guess)
+      const w = await h.owner.query("SELECT 1 FROM pg_stat_activity WHERE usename = $1 AND wait_event_type = 'Lock'", [h.roles.reviewer]);
+      if (w.rowCount !== null && w.rowCount > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect((await h.owner.query("SELECT 1 FROM pg_stat_activity WHERE usename = $1 AND wait_event_type = 'Lock'", [h.roles.reviewer])).rowCount, "the second decision waits for the first transaction").toBeGreaterThan(0);
+    expect(finished).toBe(false);
     expect(await h.store.listDecisions(r)).toHaveLength(0); // the doomed write is not visible
     doomed.child.kill("SIGKILL");
     await doomed.exited;

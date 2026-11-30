@@ -12,13 +12,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { DatabaseError, type Pool, type PoolClient, type QueryResultRow } from "pg";
 import { beginReadCommitted, safeRollback, watchClient } from "../storage/postgresEventStore.js";
-import { ACTOR_PATTERN, DEFAULT_COORDINATOR_SCHEMA, LIMITS, NAME_PATTERN, assertIdentifier } from "./ddl.js";
+import { ACTION_DIGEST_PATTERN, ACTOR_PATTERN, DEFAULT_COORDINATOR_SCHEMA, LIMITS, NAME_PATTERN, TOKEN_PATTERN, assertIdentifier } from "./ddl.js";
 import type { DecisionKind, Disposition, RunState, Sensitivity } from "./policy.js";
 
 export type CoordinatorErrorCode =
   | "INVALID_INPUT" | "RUN_NOT_FOUND" | "RUN_EXISTS" | "NOT_REQUESTER" | "ILLEGAL_TRANSITION" | "POLICY_MISMATCH" | "VERSION_CONFLICT" | "NOT_CLAIMABLE" | "CLAIM_HELD"
-  | "STALE_FENCING" | "CLAIM_EXPIRED" | "DECISION_ID_REUSED" | "DECISION_LIMIT" | "PAYLOAD_MISMATCH" | "EVENT_NOT_FOUND" | "NO_ATTEMPT"
-  | "LOCK_TIMEOUT" | "STATEMENT_TIMEOUT" | "STORAGE_REJECTED" | "COMMIT_UNCERTAIN";
+  | "STALE_FENCING" | "CLAIM_EXPIRED" | "DECISION_ID_REUSED" | "DECISION_LIMIT" | "PAYLOAD_MISMATCH" | "ACTION_MISMATCH" | "EVENT_NOT_FOUND" | "NO_ATTEMPT"
+  | "LOCK_TIMEOUT" | "STATEMENT_TIMEOUT" | "CLIENT_TIMEOUT" | "STORAGE_REJECTED" | "COMMIT_UNCERTAIN";
 
 /** Messages are deliberately generic: no identifier, holder or epoch of another party is ever put in an error message (it may be forwarded to a client). The raw database error stays in `cause`. */
 export class CoordinatorError extends Error {
@@ -35,6 +35,8 @@ export interface RunRecord {
   readonly version: number;
   readonly requiredApprovals: 1 | 2 | undefined;
   readonly sensitivity: Sensitivity | undefined;
+  /** sha-256 (hex) of the action the approvers are asked about; fixed when approval is requested. */
+  readonly actionDigest: string | undefined;
   readonly outcome: "APPROVED" | "REJECTED" | undefined;
   readonly decidedFencingEpoch: number | undefined;
 }
@@ -58,7 +60,7 @@ export interface ClaimRecord {
   readonly leaseExpiresAt: Date;
   readonly released: boolean;
 }
-export type OutboxKind = "RUN_APPROVED_DECIDED" | "RUN_REJECTED" | "RUN_LATE_REFUSAL";
+export type OutboxKind = "RUN_APPROVED_DECIDED" | "RUN_REJECTED" | "RUN_LATE_REFUSAL" | "RUN_LATE_REVOCATION";
 export interface OutboxRecord {
   readonly seq: number;
   readonly eventId: string;
@@ -84,18 +86,52 @@ export interface CompleteResult { readonly state: RunState; readonly version: nu
 /** The identity of one claim attempt of one worker process: a worker id plus a secret token that only that process knows (generate it with `newClaimToken()` and keep it for retries). */
 export interface ClaimIdentity { readonly runId: string; readonly workerId: string; readonly claimToken: string }
 
+/** 256 random bits, URL-safe (43 characters). The token is a BEARER SECRET: keep it in the worker process and reuse it only for retries of the same claim. */
 export function newClaimToken(): string {
-  return randomBytes(24).toString("base64url");
+  return randomBytes(32).toString("base64url");
 }
-const TOKEN = /^[A-Za-z0-9_-]{32,128}$/;
-function hashToken(token: unknown): string {
-  if (typeof token !== "string" || !TOKEN.test(token)) throw new CoordinatorError("INVALID_INPUT", "claimToken must be 32-128 URL-safe characters (use newClaimToken())");
-  return createHash("sha256").update(token).digest("hex");
+function claimToken(token: unknown): string {
+  if (typeof token !== "string" || !TOKEN_PATTERN.test(token)) throw new CoordinatorError("INVALID_INPUT", "claimToken must be 43-128 URL-safe characters (use newClaimToken())");
+  return token;
+}
+/** The digest that fixes WHICH action the approvers are asked about: sha-256 (lowercase hex) of the exact UTF-8 bytes of the host's own serialization of the action. */
+export function actionDigestOf(action: string): string {
+  return createHash("sha256").update(action, "utf8").digest("hex");
 }
 
-interface RunRow { run_id: string; requested_by: string; state: RunState; version: string; required_approvals: number | null; sensitivity: Sensitivity | null; outcome: "APPROVED" | "REJECTED" | null; decided_fencing_epoch: string | null }
+/**
+ * Strict JSON for the opaque `result`: only null, booleans, finite numbers, strings (no NUL, no lone surrogate), arrays and plain objects, at most 64 levels deep and `maxClientResultBytes`
+ * once serialized. Anything else (undefined inside a structure, BigInt, NaN, Infinity, functions, symbols, Date, Map, Set, class instances, cycles) is INVALID_INPUT instead of being silently
+ * rewritten, so two different values can never compare equal on replay. A top-level `undefined` means "no result" (null).
+ */
+function strictJson(value: unknown): string {
+  const seen = new Set<object>();
+  const fail = (why: string): never => { throw new CoordinatorError("INVALID_INPUT", `result is not strict JSON: ${why}`); };
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 64) fail("nested too deeply");
+    if (v === null || typeof v === "boolean") return;
+    if (typeof v === "number") { if (!Number.isFinite(v)) fail("non-finite number"); return; }
+    if (typeof v === "string") { if (v.includes("\u0000") || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(v)) fail("a string with NUL or a lone surrogate"); return; }
+    if (Array.isArray(v)) { if (seen.has(v)) fail("cycle"); seen.add(v); for (const x of v) walk(x, depth + 1); seen.delete(v); return; }
+    if (typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+      if (seen.has(v)) fail("cycle");
+      seen.add(v);
+      for (const [k, x] of Object.entries(v)) { walk(k, depth + 1); walk(x, depth + 1); }
+      seen.delete(v);
+      return;
+    }
+    fail(`unsupported value of type ${typeof v}`);
+  };
+  const root = value === undefined ? null : value;
+  walk(root, 0);
+  const text = JSON.stringify(root);
+  if (Buffer.byteLength(text) > LIMITS.maxClientResultBytes) throw new CoordinatorError("INVALID_INPUT", `result must be at most ${LIMITS.maxClientResultBytes} bytes of JSON`);
+  return text;
+}
+
+interface RunRow { run_id: string; requested_by: string; state: RunState; version: string; required_approvals: number | null; sensitivity: Sensitivity | null; action_digest: string | null; outcome: "APPROVED" | "REJECTED" | null; decided_fencing_epoch: string | null }
 function toRun(row: RunRow): RunRecord {
-  return { runId: row.run_id, requestedBy: row.requested_by, state: row.state, version: Number(row.version), requiredApprovals: row.required_approvals === null ? undefined : (row.required_approvals as 1 | 2), sensitivity: row.sensitivity ?? undefined, outcome: row.outcome ?? undefined, decidedFencingEpoch: row.decided_fencing_epoch === null ? undefined : Number(row.decided_fencing_epoch) };
+  return { runId: row.run_id, requestedBy: row.requested_by, state: row.state, version: Number(row.version), requiredApprovals: row.required_approvals === null ? undefined : (row.required_approvals as 1 | 2), sensitivity: row.sensitivity ?? undefined, actionDigest: row.action_digest ?? undefined, outcome: row.outcome ?? undefined, decidedFencingEpoch: row.decided_fencing_epoch === null ? undefined : Number(row.decided_fencing_epoch) };
 }
 interface DecisionRow { seq: string; run_id: string; decision_id: string; kind: DecisionKind; reviewer_id: string; identity_assurance: "HOST_ASSERTED"; reason: string | null; applied: boolean; disposition: Disposition; state_before: RunState; state_after: RunState }
 interface OutboxRow { seq: string; event_id: string; run_id: string; kind: OutboxKind; payload: unknown; status: "PENDING" | "DISPATCHED"; attempts: number }
@@ -118,6 +154,11 @@ export interface CoordinatorTimeouts {
   readonly statementTimeoutMs?: number;
   /** A transaction left idle (a stalled caller) is terminated by the server after this long. Default 30 s. */
   readonly idleInTransactionTimeoutMs?: number;
+  /**
+   * Client-side deadline of a whole call (connect, transaction, COMMIT). The server-side timeouts cannot help when the network black-holes an answer: after this long the connection is
+   * destroyed and the call fails with CLIENT_TIMEOUT, or with COMMIT_UNCERTAIN if COMMIT had been sent. Default 30 s.
+   */
+  readonly callTimeoutMs?: number;
 }
 export interface CoordinatorStoreOptions {
   readonly schema?: string;
@@ -129,12 +170,15 @@ type Family = keyof CoordinatorPools;
 export class CoordinatorStore {
   private readonly S: string;
   private readonly settings: string;
+  private readonly callTimeoutMs: number;
 
   constructor(private readonly pools: CoordinatorPools, options: CoordinatorStoreOptions = {}) {
     this.S = assertIdentifier(options.schema ?? DEFAULT_COORDINATOR_SCHEMA, "schema name");
     const t = options.timeouts ?? {};
     const ms = (v: number | undefined, d: number): number => { const n = v ?? d; if (!Number.isInteger(n) || n < 1 || n > 600_000) throw new Error("timeouts must be integers between 1 and 600000 ms"); return n; };
-    this.settings = `SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}`;
+    this.callTimeoutMs = ms(t.callTimeoutMs, 30_000);
+    // DISCARD TEMP first: a session that was handed a temporary table named like a type (any role may create one) must not be able to break the functions for the next caller of the same connection.
+    this.settings = `DISCARD TEMP; SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}`;
   }
 
   // ---- reads (reader role; no lock, one statement each) --------------------------------------------------------------------------------------------------------
@@ -174,14 +218,18 @@ export class CoordinatorStore {
     return { run: { state: row.out_state, version: Number(row.out_version) }, created: row.out_created };
   }
 
-  /** PENDING -> AWAITING_APPROVAL, setting the (immutable) approval policy. Only the run's requester. A retry with the same policy returns the run unchanged. */
-  async requestApproval(input: { runId: string; actor: string; sensitivity: Sensitivity; requiredApprovals?: 1 | 2; expectedVersion?: number }): Promise<{ run: { state: RunState; version: number; requiredApprovals: 1 | 2; sensitivity: Sensitivity }; replay: boolean }> {
+  /**
+   * PENDING -> AWAITING_APPROVAL, setting the (immutable) approval policy and the digest of the ACTION the approvers are asked about. Only the run's requester. A retry with the same request
+   * returns the run unchanged WITH ITS CURRENT STATE (a late retry may find the run already aborted or rejected: read `run.state`).
+   */
+  async requestApproval(input: { runId: string; actor: string; sensitivity: Sensitivity; actionDigest: string; requiredApprovals?: 1 | 2; expectedVersion?: number }): Promise<{ run: { state: RunState; version: number; requiredApprovals: 1 | 2; sensitivity: Sensitivity }; replay: boolean }> {
+    if (typeof input.actionDigest !== "string" || !ACTION_DIGEST_PATTERN.test(input.actionDigest)) throw new CoordinatorError("INVALID_INPUT", "actionDigest must be a lowercase sha-256 hex digest (see actionDigestOf)");
     const row = await this.call<{ out_state: RunState; out_version: string; out_required: number; out_sensitivity: Sensitivity; out_replay: boolean }>("requester",
-      `SELECT * FROM ${this.S}.request_approval($1, $2, $3, $4, $5)`, [str(input.runId, "runId"), str(input.actor, "actor"), input.sensitivity, input.requiredApprovals ?? null, version(input.expectedVersion)]);
+      `SELECT * FROM ${this.S}.request_approval($1, $2, $3, $4, $5, $6)`, [str(input.runId, "runId"), str(input.actor, "actor"), input.sensitivity, input.requiredApprovals ?? null, version(input.expectedVersion), input.actionDigest]);
     return { run: { state: row.out_state, version: Number(row.out_version), requiredApprovals: row.out_required as 1 | 2, sensitivity: row.out_sensitivity }, replay: row.out_replay };
   }
 
-  /** Non-terminal -> ABORTED, with who and why. Idempotent on an already ABORTED run. */
+  /** Non-terminal -> ABORTED, with who and why. Only the run's requester. Idempotent on an already ABORTED run. */
   async abortRun(input: { runId: string; actor: string; reason?: string; expectedVersion?: number }): Promise<{ run: { state: RunState; version: number }; replay: boolean }> {
     const row = await this.call<{ out_state: RunState; out_version: string; out_replay: boolean }>("requester", `SELECT * FROM ${this.S}.abort_run($1, $2, $3, $4)`,
       [str(input.runId, "runId"), str(input.actor, "actor"), input.reason ?? null, version(input.expectedVersion)]);
@@ -209,31 +257,33 @@ export class CoordinatorStore {
    * workerId, without the token, is refused.
    */
   async claimRun(input: ClaimIdentity & { leaseMs: number }): Promise<ClaimResult> {
-    const row = await this.call<{ out_epoch: string; out_lease: Date; out_replay: boolean }>("worker", `SELECT * FROM ${this.S}.claim_run($1, $2, $3, $4)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), hashToken(input.claimToken), lease(input.leaseMs)]);
+    const row = await this.call<{ out_epoch: string; out_lease: Date; out_replay: boolean }>("worker", `SELECT * FROM ${this.S}.claim_run($1, $2, $3, $4)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), claimToken(input.claimToken), lease(input.leaseMs)]);
     return { fencingEpoch: Number(row.out_epoch), leaseExpiresAt: row.out_lease, replay: row.out_replay };
   }
 
   /** Extends the lease of the CURRENT epoch (never shortens it), only while the run is still APPROVED. A stale epoch is STALE_FENCING; an expired or released lease is CLAIM_EXPIRED. */
   async renewClaim(input: ClaimIdentity & { fencingEpoch: number; leaseMs: number }): Promise<{ leaseExpiresAt: Date }> {
-    const row = await this.call<{ out_lease: Date }>("worker", `SELECT * FROM ${this.S}.renew_claim($1, $2, $3, $4, $5)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), hashToken(input.claimToken), lease(input.leaseMs)]);
+    const row = await this.call<{ out_lease: Date }>("worker", `SELECT * FROM ${this.S}.renew_claim($1, $2, $3, $4, $5)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), claimToken(input.claimToken), lease(input.leaseMs)]);
     return { leaseExpiresAt: row.out_lease };
   }
 
   /** Gives the lease up. Idempotent for the holder of that epoch; once someone else holds a newer epoch the answer is STALE_FENCING (you hold nothing). */
   async releaseClaim(input: ClaimIdentity & { fencingEpoch: number }): Promise<{ replay: boolean }> {
-    const row = await this.call<{ out_replay: boolean }>("worker", `SELECT * FROM ${this.S}.release_claim($1, $2, $3, $4)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), hashToken(input.claimToken)]);
+    const row = await this.call<{ out_replay: boolean }>("worker", `SELECT * FROM ${this.S}.release_claim($1, $2, $3, $4)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), claimToken(input.claimToken)]);
     return { replay: row.out_replay };
   }
 
   /**
-   * APPROVED -> DECIDED with its outbox event, under a LIVE claim of the given epoch, worker and token, in one transaction. The payload is BUILT BY THE DATABASE from the run's own
-   * records plus `result` (opaque host JSON, never an authorization). A retry by the same holder with the same result finds the same row; another result is PAYLOAD_MISMATCH.
+   * APPROVED -> DECIDED with its outbox event, under a LIVE claim of the given epoch, worker and token, in one transaction. `action` is the exact text whose sha-256 was fixed when approval was
+   * requested: the database refuses any other (ACTION_MISMATCH), so a worker cannot decide a run with an action other than the one the approvers were asked about (it does NOT prove they saw it).
+   * The payload is BUILT BY THE DATABASE from the run's own records plus `result` (opaque host JSON, never an authorization). A retry by the same holder with the same action and result finds the
+   * same row; another result is PAYLOAD_MISMATCH.
    */
-  async completeDecision(input: ClaimIdentity & { fencingEpoch: number; result?: unknown }): Promise<CompleteResult> {
-    const json = JSON.stringify(input.result === undefined ? null : input.result);
-    if (json === undefined || Buffer.byteLength(json) > LIMITS.maxPayloadBytes) throw new CoordinatorError("INVALID_INPUT", `result must be JSON-serializable and at most ${LIMITS.maxPayloadBytes} bytes`);
+  async completeDecision(input: ClaimIdentity & { fencingEpoch: number; action: string; result?: unknown }): Promise<CompleteResult> {
+    if (typeof input.action !== "string" || Buffer.byteLength(input.action) > LIMITS.maxPayloadBytes) throw new CoordinatorError("INVALID_INPUT", `action must be a string of at most ${LIMITS.maxPayloadBytes} bytes`);
+    const json = strictJson(input.result);
     const row = await this.call<{ out_state: RunState; out_version: string; out_event_id: string; out_seq: string; out_payload: unknown; out_replay: boolean }>("worker",
-      `SELECT * FROM ${this.S}.complete_decision($1, $2, $3, $4, $5::jsonb)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), hashToken(input.claimToken), json]);
+      `SELECT * FROM ${this.S}.complete_decision($1, $2, $3, $4, $5, $6::jsonb)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), claimToken(input.claimToken), input.action, json]);
     return { state: row.out_state, version: Number(row.out_version), outbox: { eventId: row.out_event_id, seq: Number(row.out_seq), payload: row.out_payload }, replay: row.out_replay };
   }
 
@@ -261,23 +311,37 @@ export class CoordinatorStore {
     });
   }
 
-  /** One READ COMMITTED transaction with the server-side timeouts. An error after COMMIT was sent without a server answer is COMMIT_UNCERTAIN: the write may or may not be durable, and every operation is safe to retry. */
+  /**
+   * One READ COMMITTED transaction with the server-side timeouts and a client-side deadline. An error after COMMIT was sent without a server answer is COMMIT_UNCERTAIN: the write may or may not be
+   * durable, and every operation is safe to retry. When the deadline passes the connection is destroyed (never rolled back through: the rollback would queue behind the hung call).
+   */
   private async tx<T>(family: Family, work: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pools[family].connect();
     const watch = watchClient(client);
     let destroy = false;
     let commitSent = false;
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await beginReadCommitted(client);
-      await client.query(this.settings);
-      const result = await work(client);
-      commitSent = true;
-      await client.query("COMMIT");
-      return result;
+      const body = (async (): Promise<T> => {
+        await beginReadCommitted(client);
+        await client.query(this.settings);
+        const result = await work(client);
+        commitSent = true;
+        await client.query("COMMIT");
+        return result;
+      })();
+      body.catch(() => undefined); // if the deadline wins, the late outcome of `body` must not become an unhandled rejection
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { timedOut = true; reject(new CoordinatorError(commitSent ? "COMMIT_UNCERTAIN" : "CLIENT_TIMEOUT", commitSent ? "no answer to COMMIT before the deadline: the write may or may not be durable; retry (every operation is retry-safe)" : "no answer before the deadline; nothing was committed")); }, this.callTimeoutMs);
+      });
+      return await Promise.race([body, deadline]);
     } catch (err) {
-      destroy = !(await safeRollback(client));
+      if (timedOut) destroy = true;
+      else destroy = !(await safeRollback(client));
       throw classify(err, commitSent);
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
       watch.stop();
       client.release(destroy || watch.broken() ? true : undefined);
     }
@@ -307,7 +371,7 @@ function lease(v: unknown): number {
   return v;
 }
 
-const DOMAIN_CODES = new Set<CoordinatorErrorCode>(["INVALID_INPUT", "RUN_NOT_FOUND", "RUN_EXISTS", "NOT_REQUESTER", "ILLEGAL_TRANSITION", "POLICY_MISMATCH", "VERSION_CONFLICT", "NOT_CLAIMABLE", "CLAIM_HELD", "STALE_FENCING", "CLAIM_EXPIRED", "DECISION_ID_REUSED", "DECISION_LIMIT", "PAYLOAD_MISMATCH", "EVENT_NOT_FOUND", "NO_ATTEMPT"]);
+const DOMAIN_CODES = new Set<CoordinatorErrorCode>(["INVALID_INPUT", "RUN_NOT_FOUND", "RUN_EXISTS", "NOT_REQUESTER", "ILLEGAL_TRANSITION", "POLICY_MISMATCH", "VERSION_CONFLICT", "NOT_CLAIMABLE", "CLAIM_HELD", "STALE_FENCING", "CLAIM_EXPIRED", "DECISION_ID_REUSED", "DECISION_LIMIT", "PAYLOAD_MISMATCH", "ACTION_MISMATCH", "EVENT_NOT_FOUND", "NO_ATTEMPT"]);
 const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code === "57P01" || code === "57P02" || code === "57P03";
 
 /**

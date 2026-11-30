@@ -3,10 +3,11 @@
  * interruption: no open transaction is left, nothing partial is visible, the pool still works, and a RETRY converges to the one intended outcome (replay = true when the first attempt
  * did commit). The error classification is tested on its own with transport errors (EPIPE, ECONNRESET) that look like SQLSTATEs and are not. Skipped without a database; mandatory in CI.
  */
-import { DatabaseError, type Pool } from "pg";
+import { DatabaseError, Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CoordinatorError, classify, newClaimToken, type CoordinatorPools, type CoordinatorStore } from "../../src/coordinator/index.js";
-import { REQUESTER, approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, identity, sleep, type CoordinatorHarness } from "./harness.js";
+import { CoordinatorError, classify, newClaimToken, type CoordinatorPools } from "../../src/coordinator/index.js";
+import { REQUESTER, TEST_DATABASE_URL, TestStore, approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, identity, sleep, type CoordinatorHarness } from "./harness.js";
+import { trackPool } from "../storage/pgTestSchema.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
@@ -44,7 +45,7 @@ d("a connection lost during a coordinator write", () => {
           const res = await t.query(...a);
           if (fired.at === undefined) {
             if (phase === "after BEGIN" && /^BEGIN/.test(text)) await kill();
-            else if (phase === "after the timeouts are set" && /^SET LOCAL lock_timeout/.test(text)) await kill();
+            else if (phase === "after the timeouts are set" && /lock_timeout/.test(text)) await kill();
             else if (phase === "after the write" && lastWrite.test(text)) await kill();
           }
           return res;
@@ -54,24 +55,30 @@ d("a connection lost during a coordinator write", () => {
     return new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => wrap(await t.connect()); const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
   }
   /** A store whose pool of ONE role family is the dying pool and whose other families are plain. */
-  const dyingStore = (family: keyof CoordinatorPools, phase: Phase, lastWrite: RegExp, fired: { at?: string }): CoordinatorStore => h.newStore((pool, f) => (f === family ? dyingPool(pool, phase, lastWrite, fired) : pool));
+  const dyingStore = (family: keyof CoordinatorPools, phase: Phase, lastWrite: RegExp, fired: { at?: string }): TestStore => h.newStore((pool, f) => (f === family ? dyingPool(pool, phase, lastWrite, fired) : pool));
 
   async function expectClean(label: string): Promise<void> {
-    await sleep(150);
     const roles = Object.values(h.roles);
-    const open = (await h.owner.query("SELECT count(*)::int c FROM pg_stat_activity WHERE usename = ANY($1) AND state LIKE 'idle in transaction%'", [roles])).rows[0].c;
+    let open = -1;
+    for (let i = 0; i < 100 && open !== 0; i++) { // the server may need a moment to notice a dead socket: poll, up to 5 s
+      open = (await h.owner.query("SELECT count(*)::int c FROM pg_stat_activity WHERE usename = ANY($1) AND state LIKE 'idle in transaction%'", [roles])).rows[0].c;
+      if (open !== 0) await sleep(50);
+    }
     expect({ openTransactions: open }, label).toEqual({ openTransactions: 0 });
     await Promise.all(Array.from({ length: 4 }, () => h.store.getRun("probe"))); // every pooled connection, and new ones, work
   }
 
+  interface Ctx { run: string; w?: ReturnType<typeof identity>; epoch?: number; lease0?: number; event?: string }
   interface Op {
     name: string;
     family: keyof CoordinatorPools;
     lastWrite: RegExp;
-    prepare(): Promise<{ run: string; w?: ReturnType<typeof identity>; epoch?: number }>;
-    call(store: CoordinatorStore, ctx: { run: string; w?: ReturnType<typeof identity>; epoch?: number }): Promise<{ replay: boolean }>;
-    applied(ctx: { run: string; epoch?: number }): Promise<void>;
-    untouched(ctx: { run: string; epoch?: number }): Promise<void>;
+    prepare(): Promise<Ctx>;
+    call(store: TestStore, ctx: Ctx): Promise<{ replay: boolean }>;
+    applied(ctx: Ctx): Promise<void>;
+    untouched(ctx: Ctx): Promise<void>;
+    /** `false` for an operation whose answer has no replay flag (a renewal). */
+    replayFlag?: boolean;
   }
   const count = async (sql: string, p: unknown[]): Promise<number> => (await h.owner.query(sql, p)).rows[0].n;
   const OPS: Op[] = [
@@ -110,6 +117,34 @@ d("a connection lost during a coordinator write", () => {
       applied: async ({ run }) => { expect((await h.store.getRun(run))?.state).toBe("DECIDED"); expect(await count(`SELECT count(*)::int n FROM ${h.schema}.outbox WHERE run_id = $1`, [run])).toBe(1); },
       untouched: async ({ run }) => { expect((await h.store.getRun(run))?.state).toBe("APPROVED"); expect(await count(`SELECT count(*)::int n FROM ${h.schema}.outbox WHERE run_id = $1`, [run])).toBe(0); },
     },
+    {
+      name: "abortRun", family: "requester", lastWrite: /abort_run/,
+      prepare: async () => { const run = `l${++n}`; await awaitingRun(h, run); return { run }; },
+      call: async (s, { run }) => { const x = await s.abortRun({ runId: run, actor: REQUESTER, reason: "r" }); return { replay: x.replay }; },
+      applied: async ({ run }) => { expect(await h.store.getRun(run)).toMatchObject({ state: "ABORTED", version: 2 }); },
+      untouched: async ({ run }) => { expect(await h.store.getRun(run)).toMatchObject({ state: "AWAITING_APPROVAL", version: 1 }); },
+    },
+    {
+      name: "renewClaim", family: "worker", lastWrite: /renew_claim/, replayFlag: false,
+      prepare: async () => { const run = `l${++n}`; await approvedRun(h, run); const w = identity(run, "w1"); const c = await h.store.claimRun({ ...w, leaseMs: 20_000 }); return { run, w, epoch: c.fencingEpoch, lease0: c.leaseExpiresAt.getTime() }; },
+      call: async (s, { w, epoch }) => { await s.renewClaim({ ...w!, fencingEpoch: epoch!, leaseMs: 900_000 }); return { replay: false }; },
+      applied: async ({ run, lease0 }) => { expect((await h.store.getClaim(run))!.leaseExpiresAt.getTime()).toBeGreaterThan(lease0! + 60_000); },
+      untouched: async ({ run, lease0 }) => { expect((await h.store.getClaim(run))!.leaseExpiresAt.getTime()).toBe(lease0); },
+    },
+    {
+      name: "releaseClaim", family: "worker", lastWrite: /release_claim/,
+      prepare: async () => { const run = `l${++n}`; await approvedRun(h, run); const w = identity(run, "w1"); const c = await h.store.claimRun({ ...w, leaseMs: 60_000 }); return { run, w, epoch: c.fencingEpoch }; },
+      call: async (s, { w, epoch }) => { const x = await s.releaseClaim({ ...w!, fencingEpoch: epoch! }); return { replay: x.replay }; },
+      applied: async ({ run }) => { expect((await h.store.getClaim(run))?.released).toBe(true); },
+      untouched: async ({ run }) => { expect((await h.store.getClaim(run))?.released).toBe(false); },
+    },
+    {
+      name: "markOutboxDispatched", family: "dispatcher", lastWrite: /outbox_mark_dispatched/,
+      prepare: async () => { const run = `l${++n}`; await awaitingRun(h, run); await h.store.recordDecision({ runId: run, decisionId: "no", kind: "REJECT", reviewerId: "carol" }); const ev = (await h.store.getOutbox(run))!.eventId; await h.store.recordOutboxAttempt(ev); return { run, event: ev }; },
+      call: async (s, { event }) => { const x = await s.markOutboxDispatched(event!); return { replay: x.replay }; },
+      applied: async ({ run }) => { expect((await h.store.getOutbox(run))?.status).toBe("DISPATCHED"); },
+      untouched: async ({ run }) => { expect((await h.store.getOutbox(run))?.status).toBe("PENDING"); },
+    },
   ];
 
   for (const op of OPS) {
@@ -130,7 +165,7 @@ d("a connection lost during a coordinator write", () => {
         await expectClean(label);
         const again = await op.call(h.store, ctx);
         await op.applied(ctx);
-        expect(again.replay, `${label}: replay`).toBe(DURABLE.includes(phase));
+        if (op.replayFlag !== false) expect(again.replay, `${label}: replay`).toBe(DURABLE.includes(phase));
       }
       expect(uncaught).toEqual([]);
     });
@@ -178,6 +213,79 @@ d("a connection lost during a coordinator write", () => {
     expect(await h.store.listDecisions(run)).toHaveLength(0);
     expect((await h.store.getRun(run))?.version).toBe(1);
   });
+
+  it("a client whose connection died is DISCARDED, never reused: the very store that suffered the fault serves the next call (kills a pooled-connection reuse of a poisoned client)", async () => {
+    const fired: { at?: string } = {};
+    const run = `l${++n}`;
+    await awaitingRun(h, run);
+    const dying = dyingStore("reviewer", "after the write", /record_decision/, fired);
+    await expect(dying.recordDecision({ runId: run, decisionId: "d", kind: "APPROVE", reviewerId: "alice" })).rejects.toBeDefined();
+    expect(fired.at).toBeDefined();
+    // the fault only fires once: the SAME store, with the SAME pool, must now work — which needs the broken client to have been removed from the pool
+    expect(await dying.recordDecision({ runId: run, decisionId: "d", kind: "APPROVE", reviewerId: "alice" })).toMatchObject({ applied: true, replay: false });
+    expect(await dying.recordDecision({ runId: run, decisionId: "d2", kind: "REVOKE", reviewerId: "alice" })).toMatchObject({ applied: true });
+  });
+
+  it("a client whose ROLLBACK itself fails is destroyed, not returned to the pool (even when the driver never reported the connection as broken)", async () => {
+    const released: unknown[] = [];
+    const spy = (pool: Pool): Pool => new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); const orig = c.release.bind(c); (c as any).release = (e?: unknown) => { released.push(e); return orig(e as never); }; return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { if (String(typeof a[0] === "string" ? a[0] : a[0]?.text) === "ROLLBACK") return Promise.reject(new Error("rollback failed")); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
+    const store = h.newStore((pool, family) => (family === "reviewer" ? spy(pool) : pool));
+    await expect(store.recordDecision({ runId: "no-such-run", decisionId: "d", kind: "APPROVE", reviewerId: "alice" })).rejects.toMatchObject({ code: "RUN_NOT_FOUND" });
+    expect(released, "the unusable client was released with an error (destroyed)").toEqual([true]);
+  });
+
+  it("every transaction applies the exact server-side limits and discards temporary objects first, and leaves no listener on the client", async () => {
+    const seen: string[] = [];
+    let listenersAfter = -1;
+    const spy = (pool: Pool): Pool => new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); const base = c.listenerCount("error"); const orig = c.release.bind(c); (c as any).release = (e?: unknown) => { listenersAfter = c.listenerCount("error") - base; return orig(e as never); }; return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/lock_timeout/.test(text)) seen.push(text); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
+    const store = h.newStore((pool, family) => (family === "requester" ? spy(pool) : pool));
+    await store.createRun({ runId: `l${++n}`, requestedBy: REQUESTER });
+    expect(seen).toEqual(["DISCARD TEMP; SET LOCAL lock_timeout = 5000; SET LOCAL statement_timeout = 15000; SET LOCAL idle_in_transaction_session_timeout = 30000"]);
+    expect(listenersAfter, "the error listener that watches the client is removed when the call ends").toBe(0);
+  });
+
+  it("a half-open connection (the answer to COMMIT is black-holed by the network): the call fails at its client deadline with COMMIT_UNCERTAIN, the connection is destroyed, and the retry converges", async () => {
+    const { createServer, connect } = await import("node:net");
+    const target = new URL(TEST_DATABASE_URL);
+    let blackhole = false;
+    const proxy = createServer((client) => {
+      const upstream = connect({ host: target.hostname, port: Number(target.port || 5432) });
+      client.on("data", (d) => upstream.write(d));
+      upstream.on("data", (d) => { if (!blackhole) client.write(d); });
+      client.on("close", () => upstream.destroy()); upstream.on("close", () => client.destroy());
+      client.on("error", () => undefined); upstream.on("error", () => undefined);
+      client.on("data", (d) => { if (d.includes(Buffer.from("COMMIT\0"))) blackhole = true; }); // from the moment COMMIT is sent, nothing comes back
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const port = (proxy.address() as { port: number }).port;
+    const run = `l${++n}`;
+    await awaitingRun(h, run);
+    try {
+      const u = new URL(h.urlFor(h.roles.reviewer)); u.hostname = "127.0.0.1"; u.port = String(port);
+      const viaProxy = trackPool(new Pool({ connectionString: u.toString(), max: 1 }));
+      const store = new TestStore({ ...h.pools, reviewer: viaProxy }, { schema: h.schema, timeouts: { callTimeoutMs: 1_500 } });
+      const t0 = Date.now();
+      const err = await store.recordDecision({ runId: run, decisionId: "d", kind: "APPROVE", reviewerId: "alice" }).catch((e: unknown) => e);
+      expect((err as CoordinatorError).code).toBe("COMMIT_UNCERTAIN");
+      expect(Date.now() - t0).toBeLessThan(6_000);
+      expect(await h.store.getRun(run), "the COMMIT really was durable").toMatchObject({ state: "APPROVED" });
+      expect(await h.store.recordDecision({ runId: run, decisionId: "d", kind: "APPROVE", reviewerId: "alice" })).toMatchObject({ replay: true, applied: true });
+      blackhole = false;
+      // a call whose own statement is black-holed BEFORE commit is CLIENT_TIMEOUT: nothing was committed
+      const run2 = `l${++n}`;
+      await awaitingRun(h, run2);
+      const stuck = createServer((client) => { client.on("data", () => undefined); client.on("error", () => undefined); });
+      await new Promise<void>((resolve) => stuck.listen(0, "127.0.0.1", resolve));
+      const u2 = new URL(h.urlFor(h.roles.reviewer)); u2.hostname = "127.0.0.1"; u2.port = String((stuck.address() as { port: number }).port);
+      const dead = trackPool(new Pool({ connectionString: u2.toString(), max: 1, connectionTimeoutMillis: 3_000 }));
+      const store2 = new TestStore({ ...h.pools, reviewer: dead }, { schema: h.schema, timeouts: { callTimeoutMs: 1_000 } });
+      const err2 = await store2.recordDecision({ runId: run2, decisionId: "d", kind: "APPROVE", reviewerId: "alice" }).catch((e: unknown) => e);
+      expect(err2).toBeDefined();
+      expect((await h.store.getRun(run2))?.state).toBe("AWAITING_APPROVAL");
+      await dead.end().catch(() => undefined);
+      stuck.close();
+    } finally { proxy.close(); }
+  }, 60_000);
 
   it("a second retry after convergence changes nothing (idempotent to the end)", async () => {
     const run = `l${++n}`;

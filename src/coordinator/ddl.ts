@@ -3,8 +3,8 @@
  *
  * SECURITY MODEL (read this before changing anything). Everything lives in ONE dedicated PostgreSQL schema (`authority_coordinator` by default), separate from the
  * Authority event journal, owned by a DEDICATED, non-login, non-superuser OWNER role that the application never uses. The application roles (requester, reviewer, worker,
- * dispatcher, reader) hold SELECT on the tables and NOTHING ELSE on them: no INSERT, UPDATE, DELETE, TRUNCATE, no sequence, no DDL, no LOCK stronger than ACCESS SHARE.
- * Every mutation goes through a SECURITY DEFINER function owned by the owner, with `search_path` pinned to the empty path, `lock_timeout` set, EXECUTE revoked from PUBLIC and
+ * dispatcher, reader) hold SELECT on the tables (except the claim token hash column) and NOTHING ELSE on them: no INSERT, UPDATE, DELETE, TRUNCATE, no sequence, no DDL, no LOCK stronger than ACCESS SHARE.
+ * Every mutation goes through a SECURITY DEFINER function owned by the owner, with `search_path` pinned to the empty path, EXECUTE revoked from PUBLIC and
  * granted to ONE role family only. The functions validate identifiers strictly, lock the run row, recompute the approval policy (quorum, requester/approver separation, limits),
  * check claims and fencing, build the outbox payloads THEMSELVES, and take every timestamp and sequence from the server. Nothing the client supplies is trusted as a fact: only as
  * a request. Row triggers re-check the structure (transitions, version, pairing at COMMIT, append-only) as a second layer against mistakes of the owner side.
@@ -22,17 +22,20 @@ export const COORDINATOR_SCHEMA_VERSION = 1;
 export const LIMITS = {
   /** Distinct reviewers that may hold an active approval on one run. */
   maxActiveApprovals: 32,
-  /** Decision rows per run for approvals/revocations; refusals may use up to `maxDecisionsWithRefusals`, so a valid refusal never fails for the number of earlier approvals. */
+  /** Decision rows of kind APPROVE/REVOKE per run. */
   maxDecisions: 1000,
-  maxDecisionsWithRefusals: 1100,
+  /** Decision rows of kind REJECT per run: counted APART, so a valid refusal never fails for the number of approvals or revocations recorded before it (nor after the run is terminal). */
+  maxRefusals: 100,
+  /** Bound of the JSON `result` of a completion measured by the database on its `jsonb::text` form; the client enforces half of it on the compact form, so a document accepted by the client always fits. */
   maxPayloadBytes: 64 * 1024,
+  maxClientResultBytes: 32 * 1024,
   minLeaseMs: 10,
   maxLeaseMs: 15 * 60 * 1000,
 } as const;
 
 const IDENTIFIER = /^[a-z_][a-z0-9_]{0,40}$/;
-/** Run, decision and worker ids: ASCII, no whitespace, 1-128 characters. Reviewer and requester ids ("actors"): the same, LOWERCASE only (canonical form). */
-const NAME_RE = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$";
+/** Run, decision and worker ids: ASCII, no whitespace, no ":" (so the colon-separated outbox event ids are injective), 1-128 characters. Reviewer and requester ids ("actors"): lowercase ASCII (canonical form). */
+const NAME_RE = "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$";
 const ACTOR_RE = "^[a-z0-9][a-z0-9._@:+-]{0,127}$";
 export const NAME_PATTERN = new RegExp(NAME_RE);
 export const ACTOR_PATTERN = new RegExp(ACTOR_RE);
@@ -50,6 +53,9 @@ export interface CoordinatorInstallOptions {
   /** Minimum number of distinct approvers for an ORDINARY operation (SENSITIVE is always 2). Default 1. */
   readonly ordinaryMinApprovals?: 1 | 2;
 }
+export const TOKEN_RE = "^[A-Za-z0-9_-]{43,128}$";
+export const TOKEN_PATTERN = new RegExp(TOKEN_RE);
+export const ACTION_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
 export function coordinatorSchemaSql(options: CoordinatorInstallOptions): string {
   const S = assertIdentifier(options.schema, "schema name");
@@ -62,7 +68,7 @@ CREATE SCHEMA ${S} AUTHORIZATION ${O};
 REVOKE ALL ON SCHEMA ${S} FROM PUBLIC;
 SET LOCAL ROLE ${O};
 
-CREATE TABLE ${S}.schema_info (version integer NOT NULL, ddl_sha256 text NOT NULL);
+CREATE TABLE ${S}.schema_info (version integer NOT NULL, ddl_sha256 text NOT NULL, catalog_sha256 text NOT NULL);
 CREATE TABLE ${S}.config (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), ordinary_min smallint NOT NULL CHECK (ordinary_min IN (1, 2)));
 INSERT INTO ${S}.config (ordinary_min) VALUES (${ordinaryMin});
 
@@ -73,13 +79,14 @@ CREATE TABLE ${S}.runs (
   version bigint NOT NULL DEFAULT 0 CHECK (version >= 0),
   required_approvals smallint CHECK (required_approvals IN (1, 2)),
   sensitivity text CHECK (sensitivity IN ('ORDINARY','SENSITIVE')),
+  action_digest text CHECK (action_digest ~ '^[0-9a-f]{64}$'),
   outcome text CHECK (outcome IN ('APPROVED','REJECTED')),
   decided_fencing_epoch bigint CHECK (decided_fencing_epoch >= 1),
   aborted_by text CHECK (aborted_by ~ '${ACTOR_RE}'),
   abort_reason text CHECK (char_length(abort_reason) <= 2000),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  CHECK (state NOT IN ('AWAITING_APPROVAL','APPROVED','DECIDED') OR (required_approvals IS NOT NULL AND sensitivity IS NOT NULL)),
+  CHECK (state NOT IN ('AWAITING_APPROVAL','APPROVED','DECIDED') OR (required_approvals IS NOT NULL AND sensitivity IS NOT NULL AND action_digest IS NOT NULL)),
   CHECK (sensitivity IS DISTINCT FROM 'SENSITIVE' OR required_approvals = 2),
   CHECK ((state = 'DECIDED') = (decided_fencing_epoch IS NOT NULL)),
   CHECK (outcome IS NOT DISTINCT FROM (CASE state WHEN 'DECIDED' THEN 'APPROVED' WHEN 'REJECTED' THEN 'REJECTED' END)),
@@ -107,7 +114,8 @@ CREATE INDEX decisions_by_run ON ${S}.decisions (run_id, seq);
 CREATE TABLE ${S}.claims (
   run_id text PRIMARY KEY REFERENCES ${S}.runs (run_id),
   worker_id text NOT NULL CHECK (worker_id ~ '${NAME_RE}'),
-  claim_token_hash text NOT NULL CHECK (claim_token_hash ~ '^[0-9a-f]{64}$'),
+  claim_token_hash text NOT NULL CHECK (claim_token_hash ~ '^[0-9a-f]{64}$'), -- sha-256 of a bearer token; application roles have NO privilege on this column
+
   fencing_epoch bigint NOT NULL CHECK (fencing_epoch >= 1),
   lease_expires_at timestamptz NOT NULL,
   released boolean NOT NULL DEFAULT false,
@@ -118,7 +126,7 @@ CREATE TABLE ${S}.outbox (
   seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   event_id text NOT NULL UNIQUE CHECK (length(event_id) BETWEEN 1 AND 400),
   run_id text NOT NULL REFERENCES ${S}.runs (run_id),
-  kind text NOT NULL CHECK (kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED','RUN_LATE_REFUSAL')),
+  kind text NOT NULL CHECK (kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED','RUN_LATE_REFUSAL','RUN_LATE_REVOCATION')),
   payload jsonb NOT NULL,
   status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','DISPATCHED')),
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -150,10 +158,25 @@ BEGIN
 END
 $f$;
 
-CREATE FUNCTION ${S}.require_hash(p_value text) RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $f$
+CREATE FUNCTION ${S}.require_token(p_value text) RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $f$
 BEGIN
-  IF p_value IS NULL OR p_value !~ '^[0-9a-f]{64}$' THEN PERFORM ${S}.fail('INVALID_INPUT', 'claim token hash is not a sha-256 hex digest'); END IF;
+  IF p_value IS NULL OR p_value !~ '${TOKEN_RE}' THEN PERFORM ${S}.fail('INVALID_INPUT', 'claim token must be 43 to 128 URL-safe characters'); END IF;
 END
+$f$;
+
+CREATE FUNCTION ${S}.require_digest(p_value text) RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $f$
+BEGIN
+  IF p_value IS NULL OR p_value !~ '^[0-9a-f]{64}$' THEN PERFORM ${S}.fail('INVALID_INPUT', 'action digest must be a lowercase sha-256 hex digest'); END IF;
+END
+$f$;
+
+-- The claim token is a BEARER SECRET: the database hashes it itself and only the hash is stored (and the hash column is not readable by any application role), so nothing readable can be replayed as a credential.
+CREATE FUNCTION ${S}.token_hash(p_token text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path = '' AS $f$
+  SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p_token, 'UTF8')), 'hex')
+$f$;
+
+CREATE FUNCTION ${S}.action_hash(p_action text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path = '' AS $f$
+  SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p_action, 'UTF8')), 'hex')
 $f$;
 
 CREATE FUNCTION ${S}.decision_event_id(p_run text, p_kind text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path = '' AS $f$
@@ -173,12 +196,17 @@ CREATE FUNCTION ${S}.active_approver_ids(p_run text) RETURNS SETOF text LANGUAGE
 $f$;
 
 CREATE FUNCTION ${S}.active_approvals(p_run text) RETURNS integer LANGUAGE sql STABLE SET search_path = '' AS $f$
-  SELECT count(*)::integer FROM ${S}.active_approver_ids(p_run)
+  SELECT count(*)::pg_catalog.int4 FROM ${S}.active_approver_ids(p_run)
 $f$;
 
-CREATE FUNCTION ${S}.approved_payload(p_run text, p_required smallint, p_result jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path = '' AS $f$
-  SELECT jsonb_build_object('runId', p_run, 'outcome', 'APPROVED', 'requiredApprovals', p_required,
-    'approvers', (SELECT coalesce(jsonb_agg(a.id ORDER BY a.id), '[]'::jsonb) FROM ${S}.active_approver_ids(p_run) a(id)), 'result', coalesce(p_result, 'null'::jsonb))
+CREATE FUNCTION ${S}.late_revocation_event_id(p_run text, p_decision text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path = '' AS $f$
+  SELECT 'coordinator:v1:' || p_run || ':RUN_LATE_REVOCATION:' || p_decision
+$f$;
+
+-- The approvers are a SNAPSHOT taken at completion (a later revocation does not edit it: it becomes a RUN_LATE_REVOCATION event). The epoch and the requester travel with the event.
+CREATE FUNCTION ${S}.approved_payload(p_run text, p_required smallint, p_digest text, p_requested_by text, p_epoch bigint, p_result jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path = '' AS $f$
+  SELECT jsonb_build_object('runId', p_run, 'outcome', 'APPROVED', 'requiredApprovals', p_required, 'actionDigest', p_digest, 'requestedBy', p_requested_by, 'fencingEpoch', p_epoch,
+    'approvers', (SELECT coalesce(jsonb_agg(a.id ORDER BY a.id), '[]'::pg_catalog.jsonb) FROM ${S}.active_approver_ids(p_run) a(id)), 'result', coalesce(p_result, 'null'::pg_catalog.jsonb))
 $f$;
 
 -- ---------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -191,7 +219,7 @@ $f$;
 
 CREATE FUNCTION ${S}.runs_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $f$
 DECLARE
-  approvals integer;
+  approvals pg_catalog.int4;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF NEW.state <> 'PENDING' OR NEW.version <> 0 THEN
@@ -211,13 +239,13 @@ BEGIN
       WHEN 'PENDING' THEN ARRAY['AWAITING_APPROVAL','REJECTED','ABORTED']
       WHEN 'AWAITING_APPROVAL' THEN ARRAY['AWAITING_APPROVAL','APPROVED','REJECTED','ABORTED']
       WHEN 'APPROVED' THEN ARRAY['APPROVED','AWAITING_APPROVAL','REJECTED','DECIDED','ABORTED']
-      ELSE ARRAY[]::text[] END)) THEN
+      ELSE ARRAY[]::pg_catalog.text[] END)) THEN
     RAISE EXCEPTION 'coordinator: illegal transition % -> % for run %', OLD.state, NEW.state, OLD.run_id USING ERRCODE = 'P0001';
   END IF;
   IF OLD.state = 'PENDING' AND NEW.state = 'AWAITING_APPROVAL' THEN
     NULL; -- the policy is set exactly here, and never changes afterwards
-  ELSIF NEW.required_approvals IS DISTINCT FROM OLD.required_approvals OR NEW.sensitivity IS DISTINCT FROM OLD.sensitivity THEN
-    RAISE EXCEPTION 'coordinator: the approval policy of run % is immutable once requested', OLD.run_id USING ERRCODE = 'P0001';
+  ELSIF NEW.required_approvals IS DISTINCT FROM OLD.required_approvals OR NEW.sensitivity IS DISTINCT FROM OLD.sensitivity OR NEW.action_digest IS DISTINCT FROM OLD.action_digest THEN
+    RAISE EXCEPTION 'coordinator: the approval policy and the action digest of run % are immutable once requested', OLD.run_id USING ERRCODE = 'P0001';
   END IF;
   IF NEW.state IN ('AWAITING_APPROVAL','APPROVED','DECIDED') THEN
     approvals := ${S}.active_approvals(NEW.run_id);
@@ -231,7 +259,8 @@ BEGIN
   IF NEW.state = 'DECIDED' AND NOT EXISTS (
       SELECT 1 FROM ${S}.claims c
       WHERE c.run_id = NEW.run_id AND c.fencing_epoch = NEW.decided_fencing_epoch AND NOT c.released AND c.lease_expires_at > clock_timestamp()) THEN
-    RAISE EXCEPTION 'coordinator: run % can only be DECIDED under a live claim of fencing epoch %', NEW.run_id, NEW.decided_fencing_epoch USING ERRCODE = 'P0001';
+    -- A lease that runs out between the function's own check and this one is the same typed, retryable answer as the function's.
+    RAISE EXCEPTION 'the claim expired or was released' USING ERRCODE = 'CR001', DETAIL = 'CLAIM_EXPIRED';
   END IF;
   NEW.updated_at := clock_timestamp();
   RETURN NEW;
@@ -240,7 +269,7 @@ $f$;
 
 CREATE FUNCTION ${S}.decisions_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $f$
 DECLARE
-  current_state text;
+  current_state pg_catalog.text;
 BEGIN
   SELECT r.state INTO current_state FROM ${S}.runs r WHERE r.run_id = NEW.run_id;
   IF current_state IS DISTINCT FROM NEW.state_before THEN
@@ -259,7 +288,7 @@ $f$;
 
 CREATE FUNCTION ${S}.claims_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $f$
 DECLARE
-  run_state text;
+  run_state pg_catalog.text;
 BEGIN
   SELECT r.state INTO run_state FROM ${S}.runs r WHERE r.run_id = NEW.run_id;
   IF TG_OP = 'INSERT' THEN
@@ -315,8 +344,8 @@ $f$;
 -- Checked at COMMIT: a run is DECIDED / REJECTED if and only if its matching decision event exists, and a late-refusal event only exists for a DECIDED run.
 CREATE FUNCTION ${S}.run_outbox_pairing() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $f$
 DECLARE
-  r record;
-  have text;
+  r pg_catalog.record;
+  have pg_catalog.text;
 BEGIN
   IF TG_TABLE_NAME = 'runs' THEN
     SELECT x.run_id, x.state INTO r FROM ${S}.runs x WHERE x.run_id = NEW.run_id;
@@ -327,7 +356,7 @@ BEGIN
     END IF;
   ELSE
     SELECT x.run_id, x.state INTO r FROM ${S}.runs x WHERE x.run_id = NEW.run_id;
-    IF (NEW.kind = 'RUN_APPROVED_DECIDED' AND r.state <> 'DECIDED') OR (NEW.kind = 'RUN_REJECTED' AND r.state <> 'REJECTED') OR (NEW.kind = 'RUN_LATE_REFUSAL' AND r.state <> 'DECIDED') THEN
+    IF (NEW.kind = 'RUN_APPROVED_DECIDED' AND r.state <> 'DECIDED') OR (NEW.kind = 'RUN_REJECTED' AND r.state <> 'REJECTED') OR (NEW.kind IN ('RUN_LATE_REFUSAL','RUN_LATE_REVOCATION') AND r.state <> 'DECIDED') THEN
       RAISE EXCEPTION 'coordinator: outbox event % for run % which is %', NEW.kind, r.run_id, r.state USING ERRCODE = 'P0001';
     END IF;
   END IF;
@@ -374,16 +403,17 @@ BEGIN
 END
 $f$;
 
-CREATE FUNCTION ${S}.request_approval(p_run text, p_actor text, p_sensitivity text, p_required integer, p_expected bigint)
+CREATE FUNCTION ${S}.request_approval(p_run text, p_actor text, p_sensitivity text, p_required integer, p_expected bigint, p_action_digest text)
 RETURNS TABLE (out_state text, out_version bigint, out_required smallint, out_sensitivity text, out_replay boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
-  minimum integer;
-  req integer;
+  minimum pg_catalog.int4;
+  req pg_catalog.int4;
 BEGIN
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_actor(p_actor, 'actor id');
+  PERFORM ${S}.require_digest(p_action_digest);
   IF p_sensitivity IS NULL OR p_sensitivity NOT IN ('ORDINARY','SENSITIVE') THEN PERFORM ${S}.fail('INVALID_INPUT', 'sensitivity must be ORDINARY or SENSITIVE'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
@@ -393,14 +423,14 @@ BEGIN
   IF req NOT IN (1, 2) THEN PERFORM ${S}.fail('INVALID_INPUT', 'requiredApprovals must be 1 or 2'); END IF;
   IF req < minimum THEN PERFORM ${S}.fail('POLICY_MISMATCH', 'fewer approvers than the policy minimum for this sensitivity'); END IF;
   IF r.state <> 'PENDING' THEN
-    IF r.sensitivity IS NOT DISTINCT FROM p_sensitivity AND r.required_approvals IS NOT DISTINCT FROM req::smallint THEN
-      RETURN QUERY SELECT r.state, r.version, r.required_approvals, r.sensitivity, true;
+    IF r.sensitivity IS NOT DISTINCT FROM p_sensitivity AND r.required_approvals IS NOT DISTINCT FROM req::pg_catalog.int2 AND r.action_digest IS NOT DISTINCT FROM p_action_digest THEN
+      RETURN QUERY SELECT r.state, r.version, r.required_approvals, r.sensitivity, true; -- a retry of the SAME request: the caller must read the state (the run may have moved on, e.g. been aborted)
       RETURN;
     END IF;
     PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'approval cannot be requested again for this run');
   END IF;
   IF p_expected IS NOT NULL AND p_expected <> r.version THEN PERFORM ${S}.fail('VERSION_CONFLICT', 'the run changed since it was read'); END IF;
-  UPDATE ${S}.runs SET state = 'AWAITING_APPROVAL', version = version + 1, required_approvals = req, sensitivity = p_sensitivity WHERE run_id = p_run RETURNING * INTO r;
+  UPDATE ${S}.runs SET state = 'AWAITING_APPROVAL', version = version + 1, required_approvals = req, sensitivity = p_sensitivity, action_digest = p_action_digest WHERE run_id = p_run RETURNING * INTO r;
   RETURN QUERY SELECT r.state, r.version, r.required_approvals, r.sensitivity, false;
 END
 $f$;
@@ -416,6 +446,7 @@ BEGIN
   IF p_reason IS NOT NULL AND char_length(p_reason) > 2000 THEN PERFORM ${S}.fail('INVALID_INPUT', 'reason is too long'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
+  IF r.requested_by <> p_actor THEN PERFORM ${S}.fail('NOT_REQUESTER', 'only the requester of a run may abort it'); END IF;
   IF r.state = 'ABORTED' THEN RETURN QUERY SELECT r.state, r.version, true; RETURN; END IF;
   IF r.state IN ('REJECTED','DECIDED') THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'the run is already terminal'); END IF;
   IF p_expected IS NOT NULL AND p_expected <> r.version THEN PERFORM ${S}.fail('VERSION_CONFLICT', 'the run changed since it was read'); END IF;
@@ -430,15 +461,16 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
   prior ${S}.decisions%ROWTYPE;
-  n integer;
-  active integer;
-  has_active boolean;
-  v_applied boolean := false;
-  v_disp text;
-  v_next text;
-  v_late boolean;
-  v_event text;
-  v_payload jsonb;
+  n_other pg_catalog.int4;
+  n_refusals pg_catalog.int4;
+  active pg_catalog.int4;
+  has_active pg_catalog.bool;
+  v_applied pg_catalog.bool := false;
+  v_disp pg_catalog.text;
+  v_next pg_catalog.text;
+  v_late pg_catalog.bool;
+  v_event pg_catalog.text;
+  v_payload pg_catalog.jsonb;
 BEGIN
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_decision, 'decision id');
@@ -454,14 +486,17 @@ BEGIN
       PERFORM ${S}.fail('DECISION_ID_REUSED', 'this decision id was recorded for a different decision');
     END IF;
     RETURN QUERY SELECT prior.applied, prior.disposition, (prior.kind = 'REJECT' AND NOT prior.applied), true, r.state, r.version,
-      (SELECT o.event_id FROM ${S}.outbox o WHERE o.run_id = p_run AND prior.kind = 'REJECT' AND
-         ((prior.applied AND o.kind = 'RUN_REJECTED') OR (NOT prior.applied AND o.event_id = ${S}.late_refusal_event_id(p_run, p_decision))));
+      (SELECT o.event_id FROM ${S}.outbox o WHERE o.run_id = p_run AND
+         ((prior.kind = 'REJECT' AND prior.applied AND o.kind = 'RUN_REJECTED')
+          OR (prior.kind = 'REJECT' AND NOT prior.applied AND o.event_id = ${S}.late_refusal_event_id(p_run, p_decision))
+          OR (prior.kind = 'REVOKE' AND NOT prior.applied AND o.event_id = ${S}.late_revocation_event_id(p_run, p_decision))));
     RETURN;
   END IF;
   IF p_expected IS NOT NULL AND p_expected <> r.version THEN PERFORM ${S}.fail('VERSION_CONFLICT', 'the run changed since it was read'); END IF;
 
-  SELECT count(*) INTO n FROM ${S}.decisions d WHERE d.run_id = p_run;
-  IF (p_kind <> 'REJECT' AND n >= ${L.maxDecisions}) OR n >= ${L.maxDecisionsWithRefusals} THEN PERFORM ${S}.fail('DECISION_LIMIT', 'too many decisions recorded for this run'); END IF;
+  -- Refusals are counted APART from approvals and revocations: a valid refusal never fails because of the number of earlier approvals (before or after the run is terminal).
+  SELECT count(*) FILTER (WHERE d.kind <> 'REJECT'), count(*) FILTER (WHERE d.kind = 'REJECT') INTO n_other, n_refusals FROM ${S}.decisions d WHERE d.run_id = p_run;
+  IF (p_kind <> 'REJECT' AND n_other >= ${L.maxDecisions}) OR (p_kind = 'REJECT' AND n_refusals >= ${L.maxRefusals}) THEN PERFORM ${S}.fail('DECISION_LIMIT', 'too many decisions recorded for this run'); END IF;
 
   active := ${S}.active_approvals(p_run);
   has_active := EXISTS (SELECT 1 FROM ${S}.active_approver_ids(p_run) a(id) WHERE a.id = p_reviewer);
@@ -490,8 +525,8 @@ BEGIN
   IF v_applied AND v_next = 'REJECTED' THEN
     -- The refusal and its outbox event are ONE transition. The payload is small by construction (no approver list): a valid refusal never fails for the number of earlier approvals.
     v_event := ${S}.decision_event_id(p_run, 'RUN_REJECTED');
-    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'REJECTED', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'reason', p_reason,
-      'requiredApprovals', r.required_approvals, 'stateWhenRefused', r.state, 'activeApprovalCount', active);
+    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'REJECTED', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'reason', p_reason, 'requestedBy', r.requested_by,
+      'actionDigest', r.action_digest, 'requiredApprovals', r.required_approvals, 'stateWhenRefused', r.state, 'activeApprovalCount', active);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_REJECTED', v_payload);
     UPDATE ${S}.runs SET state = 'REJECTED', outcome = 'REJECTED', version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
   ELSIF v_applied THEN
@@ -499,25 +534,33 @@ BEGIN
   ELSIF v_late AND r.state = 'DECIDED' THEN
     -- A refusal after the decision cannot undo anything: it is recorded durably as its OWN event, and says so.
     v_event := ${S}.late_refusal_event_id(p_run, p_decision);
-    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REFUSAL', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'reason', p_reason,
-      'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
+    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REFUSAL', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'reason', p_reason, 'requestedBy', r.requested_by,
+      'actionDigest', r.action_digest, 'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_LATE_REFUSAL', v_payload);
+  ELSIF p_kind = 'REVOKE' AND r.state = 'DECIDED' AND has_active THEN
+    -- An approver withdraws after the decision: the approvers recorded in the decision event are a snapshot, so the withdrawal gets its own durable event.
+    v_event := ${S}.late_revocation_event_id(p_run, p_decision);
+    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REVOCATION', 'decisionId', p_decision, 'revokedBy', p_reviewer, 'reason', p_reason, 'requestedBy', r.requested_by,
+      'actionDigest', r.action_digest, 'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
+    INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_LATE_REVOCATION', v_payload);
   END IF;
   RETURN QUERY SELECT v_applied, v_disp, v_late, false, r.state, r.version, v_event;
 END
 $f$;
 
-CREATE FUNCTION ${S}.claim_run(p_run text, p_worker text, p_token_hash text, p_lease_ms integer)
+CREATE FUNCTION ${S}.claim_run(p_run text, p_worker text, p_token text, p_lease_ms integer)
 RETURNS TABLE (out_epoch bigint, out_lease timestamptz, out_replay boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
-  c record;
-  v_live boolean;
+  c pg_catalog.record;
+  v_live pg_catalog.bool;
+  v_hash pg_catalog.text;
 BEGIN
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
-  PERFORM ${S}.require_hash(p_token_hash);
+  PERFORM ${S}.require_token(p_token);
+  v_hash := ${S}.token_hash(p_token);
   IF p_lease_ms IS NULL OR p_lease_ms < ${L.minLeaseMs} OR p_lease_ms > ${L.maxLeaseMs} THEN PERFORM ${S}.fail('INVALID_INPUT', 'lease duration out of bounds'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
@@ -525,37 +568,39 @@ BEGIN
   SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
   IF NOT FOUND THEN
     INSERT INTO ${S}.claims (run_id, worker_id, claim_token_hash, fencing_epoch, lease_expires_at)
-    VALUES (p_run, p_worker, p_token_hash, 1, clock_timestamp() + make_interval(secs => p_lease_ms / 1000.0));
+    VALUES (p_run, p_worker, v_hash, 1, clock_timestamp() + make_interval(secs => p_lease_ms / 1000.0));
     RETURN QUERY SELECT cl.fencing_epoch, cl.lease_expires_at, false FROM ${S}.claims cl WHERE cl.run_id = p_run;
     RETURN;
   END IF;
   v_live := NOT c.released AND c.lease_expires_at > clock_timestamp();
   IF v_live THEN
     -- A retry of the SAME claim (same worker AND same secret token) gets its claim back; anything else is refused. Two processes sharing a worker id do not share a claim.
-    IF c.worker_id = p_worker AND c.claim_token_hash = p_token_hash THEN RETURN QUERY SELECT c.fencing_epoch, c.lease_expires_at, true; RETURN; END IF;
+    IF c.worker_id = p_worker AND c.claim_token_hash = v_hash THEN RETURN QUERY SELECT c.fencing_epoch, c.lease_expires_at, true; RETURN; END IF;
     PERFORM ${S}.fail('CLAIM_HELD', 'the run is claimed by another holder');
   END IF;
-  UPDATE ${S}.claims SET worker_id = p_worker, claim_token_hash = p_token_hash, fencing_epoch = fencing_epoch + 1, released = false,
+  UPDATE ${S}.claims SET worker_id = p_worker, claim_token_hash = v_hash, fencing_epoch = fencing_epoch + 1, released = false,
     lease_expires_at = clock_timestamp() + make_interval(secs => p_lease_ms / 1000.0) WHERE run_id = p_run AND fencing_epoch = c.fencing_epoch;
   RETURN QUERY SELECT cl.fencing_epoch, cl.lease_expires_at, false FROM ${S}.claims cl WHERE cl.run_id = p_run;
 END
 $f$;
 
-CREATE FUNCTION ${S}.renew_claim(p_run text, p_worker text, p_epoch bigint, p_token_hash text, p_lease_ms integer)
+CREATE FUNCTION ${S}.renew_claim(p_run text, p_worker text, p_epoch bigint, p_token text, p_lease_ms integer)
 RETURNS TABLE (out_lease timestamptz)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
-  c record;
+  c pg_catalog.record;
+  v_hash pg_catalog.text;
 BEGIN
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
-  PERFORM ${S}.require_hash(p_token_hash);
+  PERFORM ${S}.require_token(p_token);
+  v_hash := ${S}.token_hash(p_token);
   IF p_lease_ms IS NULL OR p_lease_ms < ${L.minLeaseMs} OR p_lease_ms > ${L.maxLeaseMs} THEN PERFORM ${S}.fail('INVALID_INPUT', 'lease duration out of bounds'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
   SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
-  IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> p_token_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
+  IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> v_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
   IF c.released OR c.lease_expires_at <= clock_timestamp() THEN PERFORM ${S}.fail('CLAIM_EXPIRED', 'the claim expired or was released'); END IF;
   -- A run that can no longer be decided (refused, aborted, revoked back to awaiting approval) tells its worker to stop.
   IF r.state <> 'APPROVED' THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'the run is no longer approved: stop working on it'); END IF;
@@ -564,46 +609,54 @@ BEGIN
 END
 $f$;
 
-CREATE FUNCTION ${S}.release_claim(p_run text, p_worker text, p_epoch bigint, p_token_hash text)
+CREATE FUNCTION ${S}.release_claim(p_run text, p_worker text, p_epoch bigint, p_token text)
 RETURNS TABLE (out_replay boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
-  c record;
+  c pg_catalog.record;
+  v_hash pg_catalog.text;
 BEGIN
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
-  PERFORM ${S}.require_hash(p_token_hash);
+  PERFORM ${S}.require_token(p_token);
+  v_hash := ${S}.token_hash(p_token);
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
   SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
-  IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> p_token_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
+  IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> v_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
   IF c.released THEN RETURN QUERY SELECT true; RETURN; END IF;
   UPDATE ${S}.claims SET released = true WHERE run_id = p_run AND fencing_epoch = p_epoch;
   RETURN QUERY SELECT false;
 END
 $f$;
 
-CREATE FUNCTION ${S}.complete_decision(p_run text, p_worker text, p_epoch bigint, p_token_hash text, p_result jsonb)
+-- The worker supplies the ACTION it is about to perform (opaque text, the exact bytes whose sha-256 was fixed when approval was requested) and an opaque result. The database refuses a completion
+-- whose action does not hash to the digest the approvers were asked about: a worker cannot decide a run with another action than the approved one. It does NOT prove that the approvers saw it.
+CREATE FUNCTION ${S}.complete_decision(p_run text, p_worker text, p_epoch bigint, p_token text, p_action text, p_result jsonb)
 RETURNS TABLE (out_state text, out_version bigint, out_event_id text, out_seq bigint, out_payload jsonb, out_replay boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
-  c record;
+  c pg_catalog.record;
   o ${S}.outbox%ROWTYPE;
-  v_payload jsonb;
+  v_payload pg_catalog.jsonb;
+  v_hash pg_catalog.text;
 BEGIN
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
-  PERFORM ${S}.require_hash(p_token_hash);
-  IF octet_length(coalesce(p_result, 'null'::jsonb)::text) > ${L.maxPayloadBytes} THEN PERFORM ${S}.fail('INVALID_INPUT', 'result is too large'); END IF;
+  PERFORM ${S}.require_token(p_token);
+  v_hash := ${S}.token_hash(p_token);
+  IF p_action IS NULL OR octet_length(p_action) > ${L.maxPayloadBytes} THEN PERFORM ${S}.fail('INVALID_INPUT', 'action is missing or too large'); END IF;
+  IF octet_length(coalesce(p_result, 'null'::pg_catalog.jsonb)::pg_catalog.text) > ${L.maxPayloadBytes} THEN PERFORM ${S}.fail('INVALID_INPUT', 'result is too large'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
   SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
-  IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> p_token_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
-  v_payload := ${S}.approved_payload(p_run, r.required_approvals, p_result);
+  IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> v_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
+  IF r.action_digest IS DISTINCT FROM ${S}.action_hash(p_action) THEN PERFORM ${S}.fail('ACTION_MISMATCH', 'the action is not the one whose digest was approved'); END IF;
+  v_payload := ${S}.approved_payload(p_run, r.required_approvals, r.action_digest, r.requested_by, p_epoch, p_result);
   IF r.state = 'DECIDED' THEN
-    -- A retry by the very holder that decided: same epoch, same worker, same secret token, same result.
+    -- A retry by the very holder that decided: same epoch, same worker, same secret token, same action, same result.
     IF r.decided_fencing_epoch IS DISTINCT FROM p_epoch THEN PERFORM ${S}.fail('STALE_FENCING', 'not the claim that decided this run'); END IF;
     SELECT * INTO o FROM ${S}.outbox x WHERE x.run_id = p_run AND x.kind = 'RUN_APPROVED_DECIDED';
     IF NOT FOUND OR o.payload <> v_payload THEN PERFORM ${S}.fail('PAYLOAD_MISMATCH', 'the run was already decided with a different result'); END IF;
@@ -621,7 +674,7 @@ $f$;
 CREATE FUNCTION ${S}.outbox_record_attempt(p_event text) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
-  n integer;
+  n pg_catalog.int4;
 BEGIN
   UPDATE ${S}.outbox SET attempts = attempts + 1 WHERE event_id = p_event AND status = 'PENDING' RETURNING attempts INTO n;
   IF n IS NULL THEN
@@ -653,9 +706,9 @@ RESET ROLE;
 
 /** The functions each role family may call (and nothing else). */
 export const ROLE_FUNCTIONS = {
-  requester: ["create_run(text, text)", "request_approval(text, text, text, integer, bigint)", "abort_run(text, text, text, bigint)"],
+  requester: ["create_run(text, text)", "request_approval(text, text, text, integer, bigint, text)", "abort_run(text, text, text, bigint)"],
   reviewer: ["record_decision(text, text, text, text, text, bigint)"],
-  worker: ["claim_run(text, text, text, integer)", "renew_claim(text, text, bigint, text, integer)", "release_claim(text, text, bigint, text)", "complete_decision(text, text, bigint, text, jsonb)"],
+  worker: ["claim_run(text, text, text, integer)", "renew_claim(text, text, bigint, text, integer)", "release_claim(text, text, bigint, text)", "complete_decision(text, text, bigint, text, text, jsonb)"],
   dispatcher: ["outbox_record_attempt(text)", "outbox_mark_dispatched(text)"],
 } as const;
 export type CoordinatorRoleFamily = keyof typeof ROLE_FUNCTIONS | "reader";
@@ -684,7 +737,9 @@ export function coordinatorGrantsSql(schema: string, owner: string, roles: Coord
   // Defaults for sessions of the application roles (the store overrides them per call; a session may change them, so they bound a careless caller, not a hostile one).
   const lines = names.map((role) => `ALTER ROLE ${role} SET lock_timeout = '5s'; ALTER ROLE ${role} SET statement_timeout = '15s'; ALTER ROLE ${role} SET idle_in_transaction_session_timeout = '30s';`);
   lines.push(`SET LOCAL ROLE ${owner};`);
-  for (const role of names) lines.push(`GRANT USAGE ON SCHEMA ${S} TO ${role};`, `GRANT SELECT ON ALL TABLES IN SCHEMA ${S} TO ${role};`);
+  // SELECT on every table EXCEPT the claim token hash: that column is a bearer credential's digest and no application role may read it.
+  for (const role of names) lines.push(`GRANT USAGE ON SCHEMA ${S} TO ${role};`, `GRANT SELECT ON ${S}.schema_info, ${S}.config, ${S}.runs, ${S}.decisions, ${S}.outbox TO ${role};`,
+    `GRANT SELECT (run_id, worker_id, fencing_epoch, lease_expires_at, released, updated_at) ON ${S}.claims TO ${role};`);
   for (const family of ["requester", "reviewer", "worker", "dispatcher"] as const) for (const fn of ROLE_FUNCTIONS[family]) lines.push(`GRANT EXECUTE ON FUNCTION ${S}.${fn} TO ${roles[family]};`);
   lines.push("RESET ROLE;");
   return lines.join("\n");

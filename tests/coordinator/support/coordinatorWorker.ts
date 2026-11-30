@@ -30,7 +30,7 @@ if (mode === "claim") {
   const claim = await store.claimRun({ runId, workerId, claimToken, leaseMs: Number(arg) });
   console.log(`CLAIMED ${claim.fencingEpoch}`);
   await next();
-  show(await outcome(() => store.completeDecision({ runId, workerId, claimToken, fencingEpoch: claim.fencingEpoch, result: { by: workerId } })));
+  show(await outcome(() => store.completeDecision({ runId, workerId, claimToken, fencingEpoch: claim.fencingEpoch, action: `{"action":"test","run":"${runId}"}`, result: { by: workerId } })));
 } else if (mode === "decide") {
   console.log("READY");
   await next();

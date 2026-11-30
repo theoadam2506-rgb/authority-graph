@@ -1,7 +1,7 @@
 /** The outbox: atomic with the decision, deterministic event id, identical payload on replay, dispatcher bookkeeping, and what an event is NOT. */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CoordinatorError } from "../../src/coordinator/index.js";
-import { approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
+import { approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, digestOf, identity, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
@@ -28,7 +28,7 @@ d("outbox", () => {
     const { r, w, epoch } = await claimed("SENSITIVE");
     const done = await h.store.completeDecision({ ...w, fencingEpoch: epoch, result: { po: "PO-1", amount: 12 } });
     expect(done.outbox).toMatchObject({ eventId: `coordinator:v1:${r}:RUN_APPROVED_DECIDED` });
-    expect(done.outbox.payload).toEqual({ runId: r, outcome: "APPROVED", requiredApprovals: 2, approvers: ["alice", "bob"], result: { po: "PO-1", amount: 12 } });
+    expect(done.outbox.payload).toEqual({ runId: r, outcome: "APPROVED", requiredApprovals: 2, actionDigest: digestOf(r), requestedBy: "requester1", fencingEpoch: epoch, approvers: ["alice", "bob"], result: { po: "PO-1", amount: 12 } });
     expect(await h.store.getRun(r)).toMatchObject({ state: "DECIDED", outcome: "APPROVED", decidedFencingEpoch: epoch });
   });
 
@@ -36,7 +36,7 @@ d("outbox", () => {
     const { r, w, epoch } = await claimed();
     const done = await h.store.completeDecision({ ...w, fencingEpoch: epoch, result: { authorityTicket: "tkt_NOT_CHECKED_BY_ANYONE", authorized: true } });
     const payload = done.outbox.payload as Record<string, unknown>;
-    expect(Object.keys(payload).sort()).toEqual(["approvers", "outcome", "requiredApprovals", "result", "runId"]); // no ticket, capability, action digest, subject or Authority event id
+    expect(Object.keys(payload).sort()).toEqual(["actionDigest", "approvers", "fencingEpoch", "outcome", "requestedBy", "requiredApprovals", "result", "runId"]); // a digest of the approved ACTION, the requester and the epoch — but no ticket, capability, subject or Authority event id
     expect(payload.result).toEqual({ authorityTicket: "tkt_NOT_CHECKED_BY_ANYONE", authorized: true }); // stored verbatim, believed by nobody
   });
 

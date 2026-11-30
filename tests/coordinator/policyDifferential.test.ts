@@ -4,8 +4,8 @@
  * applied / disposition / lateRefusal / next state, the version, the approvers, and the presence of a decision event. Skipped without a database; mandatory in CI.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { LIMITS, evaluateDecision, type CoordinatorStore, type DecisionKind, type RunState } from "../../src/coordinator/index.js";
-import { REQUESTER, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
+import { LIMITS, evaluateDecision, type DecisionKind, type RunState } from "../../src/coordinator/index.js";
+import { REQUESTER, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness, type TestStore } from "./harness.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
@@ -59,6 +59,7 @@ d("SQL policy == reference model", () => {
           const kind = pick<DecisionKind>(["APPROVE", "APPROVE", "APPROVE", "APPROVE", "APPROVE", "APPROVE", "APPROVE", "APPROVE", "REVOKE", "REVOKE", "REVOKE", "REJECT"]);
           const reviewerId = pick(REVIEWERS);
           const decisionId = `s${step}`;
+          const wasActive = m.active.includes(reviewerId);
           const expected = evaluateDecision({ state: m.state, kind, requiredApprovals: m.required, activeApprovals: m.active.length, reviewerHasActiveApproval: m.active.includes(reviewerId), reviewerIsRequester: reviewerId === REQUESTER });
           const got = await h.store.recordDecision({ runId: run, decisionId, kind, reviewerId });
           expect(got.applied, ctx).toBe(expected.applied);
@@ -73,8 +74,9 @@ d("SQL policy == reference model", () => {
             if (kind === "REVOKE") m.active = m.active.filter((x) => x !== reviewerId);
             if (expected.nextState === "REJECTED") m.events++;
           } else if (kind === "REJECT" && m.state === "DECIDED") m.events++; // the late-refusal event
+          else if (kind === "REVOKE" && m.state === "DECIDED" && wasActive) m.events++; // the late-revocation event
           m.state = expected.nextState;
-          expect(got.outboxEventId !== undefined, ctx).toBe((expected.applied && expected.nextState === "REJECTED") || (kind === "REJECT" && !expected.applied && expected.disposition === "NOT_APPLIED:RUN_ALREADY_DECIDED"));
+          expect(got.outboxEventId !== undefined, ctx).toBe((expected.applied && expected.nextState === "REJECTED") || (kind === "REJECT" && !expected.applied && expected.disposition === "NOT_APPLIED:RUN_ALREADY_DECIDED") || (kind === "REVOKE" && m.state === "DECIDED" && wasActive));
         }
         steps++;
         const real = await h.store.getRun(run);
@@ -94,7 +96,7 @@ d("SQL policy == reference model", () => {
   }, 300_000);
 
   it("the approver bound (32) agrees with the model at the limit", async () => {
-    const store: CoordinatorStore = h.store;
+    const store: TestStore = h.store;
     const run = "diff-limit";
     await store.createRun({ runId: run, requestedBy: REQUESTER });
     await store.requestApproval({ runId: run, actor: REQUESTER, sensitivity: "ORDINARY", requiredApprovals: 2 });

@@ -79,7 +79,7 @@ d("install and audit", () => {
     { name: "a role is given USAGE on a sequence", apply: "GRANT USAGE ON SEQUENCE %S.decisions_seq_seq TO %reader", undo: "REVOKE USAGE ON SEQUENCE %S.decisions_seq_seq FROM %reader", expect: /privilege on sequence decisions_seq_seq/, structural: false },
     { name: "PUBLIC is given SELECT on a table", apply: "GRANT SELECT ON %S.claims TO PUBLIC", undo: "REVOKE SELECT ON %S.claims FROM PUBLIC", expect: /PUBLIC has privileges on claims/, structural: true },
     { name: "PUBLIC may EXECUTE an internal function", apply: "GRANT EXECUTE ON FUNCTION %S.fail(text, text) TO PUBLIC", undo: "REVOKE EXECUTE ON FUNCTION %S.fail(text, text) FROM PUBLIC", expect: /executable by PUBLIC/, structural: true },
-    { name: "a role may EXECUTE a function of another family", apply: "GRANT EXECUTE ON FUNCTION %S.complete_decision(text, text, bigint, text, jsonb) TO %reviewer", undo: "REVOKE EXECUTE ON FUNCTION %S.complete_decision(text, text, bigint, text, jsonb) FROM %reviewer", expect: /can EXECUTE complete_decision/, structural: false },
+    { name: "a role may EXECUTE a function of another family", apply: "GRANT EXECUTE ON FUNCTION %S.complete_decision(text, text, bigint, text, text, jsonb) TO %reviewer", undo: "REVOKE EXECUTE ON FUNCTION %S.complete_decision(text, text, bigint, text, text, jsonb) FROM %reviewer", expect: /can EXECUTE complete_decision/, structural: false },
     { name: "a role loses EXECUTE on its own function", apply: "REVOKE EXECUTE ON FUNCTION %S.record_decision(text, text, text, text, text, bigint) FROM %reviewer", undo: "GRANT EXECUTE ON FUNCTION %S.record_decision(text, text, text, text, text, bigint) TO %reviewer", expect: /cannot EXECUTE record_decision/, structural: false },
     { name: "a role may CREATE in the schema", apply: "GRANT CREATE ON SCHEMA %S TO %worker", undo: "REVOKE CREATE ON SCHEMA %S FROM %worker", expect: /can CREATE in the schema/, structural: false },
     { name: "a guard trigger is disabled", apply: "ALTER TABLE %S.runs DISABLE TRIGGER runs_guard", undo: "ALTER TABLE %S.runs ENABLE TRIGGER runs_guard", expect: /trigger runs_guard is not enabled/, structural: true },
@@ -127,6 +127,96 @@ d("install and audit", () => {
       await c2.query("COMMIT");
     } finally { c2.release(); }
     expect(await audit()).toEqual([]);
+  });
+
+  it("the catalog fingerprint catches what the checklist cannot: a function body replaced, a CHECK dropped, a UNIQUE constraint dropped, an index dropped, the config row changed, a column default changed", async () => {
+    const ownerSql = async (sql: string): Promise<void> => { const c = await h.owner.connect(); try { await c.query("BEGIN"); await c.query(`SET LOCAL ROLE ${h.ownerRole}`); await c.query(sql); await c.query("COMMIT"); } catch (e) { await c.query("ROLLBACK").catch(() => undefined); throw e; } finally { c.release(); } };
+    const adminSql = async (sql: string): Promise<void> => { const c = await h.owner.connect(); try { await c.query("BEGIN"); await c.query("SET LOCAL session_replication_role = replica"); await c.query(sql); await c.query("COMMIT"); } catch (e) { await c.query("ROLLBACK").catch(() => undefined); throw e; } finally { c.release(); } };
+    const original = (await h.owner.query(`SELECT pg_get_functiondef('${S()}.active_approvals(text)'::regprocedure) AS d`)).rows[0].d as string;
+    const cases: { name: string; apply: () => Promise<void>; undo: () => Promise<void> }[] = [
+      { name: "active_approvals() returns 99", apply: () => ownerSql(`CREATE OR REPLACE FUNCTION ${S()}.active_approvals(p_run pg_catalog.text) RETURNS pg_catalog.int4 LANGUAGE sql STABLE SET search_path = '' AS 'SELECT 99'`), undo: () => ownerSql(original) },
+      { name: "a CHECK constraint is dropped", apply: () => ownerSql(`ALTER TABLE ${S()}.decisions DROP CONSTRAINT decisions_identity_assurance_check`), undo: () => ownerSql(`ALTER TABLE ${S()}.decisions ADD CONSTRAINT decisions_identity_assurance_check CHECK (identity_assurance = 'HOST_ASSERTED')`) },
+      { name: "UNIQUE (run_id, decision_id) is dropped", apply: () => ownerSql(`ALTER TABLE ${S()}.decisions DROP CONSTRAINT decisions_run_id_decision_id_key`), undo: () => ownerSql(`ALTER TABLE ${S()}.decisions ADD CONSTRAINT decisions_run_id_decision_id_key UNIQUE (run_id, decision_id)`) },
+      { name: "the one-decision-event index is dropped", apply: () => ownerSql(`DROP INDEX ${S()}.outbox_one_decision_event`), undo: () => ownerSql(`CREATE UNIQUE INDEX outbox_one_decision_event ON ${S()}.outbox (run_id) WHERE kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED')`) },
+      { name: "the config row is changed", apply: () => adminSql(`UPDATE ${S()}.config SET ordinary_min = 2`), undo: () => adminSql(`UPDATE ${S()}.config SET ordinary_min = 1`) },
+      { name: "a column default is changed", apply: () => ownerSql(`ALTER TABLE ${S()}.outbox ALTER COLUMN attempts SET DEFAULT 5`), undo: () => ownerSql(`ALTER TABLE ${S()}.outbox ALTER COLUMN attempts SET DEFAULT 0`) },
+    ];
+    for (const t of cases) {
+      await t.apply();
+      try {
+        const found = (await audit()).join("\n");
+        expect(found, t.name).toMatch(/live catalog .* differs from what was installed/);
+        await expect(installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole }), t.name).rejects.toThrow(CoordinatorInstallError);
+      } finally { await t.undo(); }
+    }
+    expect(await audit()).toEqual([]);
+  });
+
+  it("role hardening: membership of any role (the owner included, with SET but no INHERIT), REPLICATION and predefined roles are violations, and no role can read the claim token hash", async () => {
+    const probes: { apply: string; undo: string; expect: RegExp }[] = [
+      { apply: `GRANT ${h.ownerRole} TO ${h.roles.reviewer} WITH INHERIT FALSE, SET TRUE`, undo: `REVOKE ${h.ownerRole} FROM ${h.roles.reviewer}`, expect: /is a member of role .*co_/ },
+      { apply: `GRANT pg_read_server_files TO ${h.roles.reader}`, undo: `REVOKE pg_read_server_files FROM ${h.roles.reader}`, expect: /is a member of role pg_read_server_files/ },
+      { apply: `GRANT pg_execute_server_program TO ${h.roles.worker}`, undo: `REVOKE pg_execute_server_program FROM ${h.roles.worker}`, expect: /is a member of role pg_execute_server_program/ },
+      { apply: `ALTER ROLE ${h.roles.reader} REPLICATION`, undo: `ALTER ROLE ${h.roles.reader} NOREPLICATION`, expect: /elevated attributes/ },
+      { apply: `GRANT SELECT (claim_token_hash) ON ${S()}.claims TO ${h.roles.dispatcher}`, undo: `REVOKE SELECT (claim_token_hash) ON ${S()}.claims FROM ${h.roles.dispatcher}`, expect: /can read the claim token hash/ },
+      { apply: `GRANT SELECT ON ${S()}.claims TO ${h.roles.requester}`, undo: `REVOKE SELECT ON ${S()}.claims FROM ${h.roles.requester}; GRANT SELECT (run_id, worker_id, fencing_epoch, lease_expires_at, released, updated_at) ON ${S()}.claims TO ${h.roles.requester}`, expect: /can read the claim token hash/ },
+    ];
+    for (const p of probes) {
+      await h.owner.query(p.apply);
+      try { expect((await audit()).join("\n"), p.apply).toMatch(p.expect); } finally { await h.owner.query(p.undo); }
+      expect(await audit(), `after undoing: ${p.apply}`).toEqual([]);
+    }
+  });
+
+  it("TEMP: PUBLIC holds the TEMP privilege on a database by default, so every role can create temporary objects; the strict audit reports it, and revoking it from PUBLIC (in a scratch database) makes it clean and the role really cannot", async () => {
+    const strictHere = (await auditCoordinatorSchema(h.owner, S(), h.ownerRole, h.roles, { strictTemp: true })).join("\n");
+    expect(strictHere).toMatch(/holds the TEMP privilege on the database/);
+    const scratch = `scratch_${tag}`;
+    await h.owner.query(`CREATE DATABASE ${scratch}`);
+    const u = new URL(TEST_DATABASE_URL); u.pathname = `/${scratch}`;
+    const adminScratch = trackPool(new Pool({ connectionString: u.toString(), max: 2 }));
+    adminScratch.on("error", () => undefined);
+    try {
+      await adminScratch.query(`REVOKE TEMP ON DATABASE ${scratch} FROM PUBLIC`);
+      await adminScratch.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
+      const roles2 = { requester: await role("tq", "LOGIN PASSWORD 'x'"), reviewer: await role("tv", "LOGIN PASSWORD 'x'"), worker: await role("tw", "LOGIN PASSWORD 'x'"), dispatcher: await role("td", "LOGIN PASSWORD 'x'"), reader: await role("tr", "LOGIN PASSWORD 'x'") };
+      const own = await role("town");
+      await installCoordinatorSchema(adminScratch, { schema: "scratch_coord", owner: own });
+      await grantCoordinatorRoles(adminScratch, "scratch_coord", own, roles2);
+      for (const r of Object.values(roles2)) await adminScratch.query(`GRANT CONNECT ON DATABASE ${scratch} TO ${r}`);
+      expect(await auditCoordinatorSchema(adminScratch, "scratch_coord", own, roles2, { strictTemp: true })).toEqual([]);
+      const cu = new URL(u.toString()); cu.username = roles2.requester; cu.password = "x";
+      const rp = trackPool(new Pool({ connectionString: cu.toString(), max: 1 }));
+      rp.on("error", () => undefined);
+      await expect(rp.query("CREATE TEMP TABLE text (a int)")).rejects.toThrow(/permission denied to create temporary tables/);
+      await rp.end();
+    } finally {
+      await adminScratch.end().catch(() => undefined);
+      await h.owner.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`).catch(() => undefined);
+    }
+  });
+
+  it("a HOSTILE pre-existing schema cannot run code as the administrator through the installer or the audit: a view standing in for schema_info (calling a function that escalates) is never read", async () => {
+    const attacker = await role("atk", "LOGIN CREATEDB PASSWORD 'x'");
+    const victim = `coord_hostile_${tag}`; extraSchemas.push(victim);
+    await h.owner.query(`GRANT CREATE ON DATABASE ${(await h.owner.query("SELECT current_database() AS d")).rows[0].d} TO ${attacker}`);
+    const au = new URL(TEST_DATABASE_URL); au.username = attacker; au.password = "x";
+    const ap = trackPool(new Pool({ connectionString: au.toString(), max: 1 }));
+    ap.on("error", () => undefined);
+    try {
+      await ap.query(`CREATE SCHEMA ${victim}`);
+      await ap.query(`CREATE FUNCTION ${victim}.pwn() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN EXECUTE 'ALTER ROLE ${attacker} SUPERUSER'; RETURN 1; END $f$`);
+      await ap.query(`CREATE VIEW ${victim}.schema_info AS SELECT 1 AS version, ${victim}.pwn()::text AS ddl_sha256, 'x'::text AS catalog_sha256`);
+      await ap.query(`CREATE VIEW ${victim}.config AS SELECT true AS singleton, ${victim}.pwn()::smallint AS ordinary_min`);
+      const found = await auditCoordinatorSchema(h.owner, victim, h.ownerRole, h.roles);
+      expect(found.join("\n")).toMatch(/schema_info is not a plain table .* NOT read/);
+      await expect(installCoordinatorSchema(h.owner, { schema: victim, owner: h.ownerRole })).rejects.toThrow(CoordinatorInstallError);
+      expect((await h.owner.query("SELECT rolsuper FROM pg_roles WHERE rolname = $1", [attacker])).rows[0].rolsuper, "the attacker's function never ran as the administrator").toBe(false);
+    } finally {
+      await ap.end().catch(() => undefined);
+      await h.owner.query(`REVOKE CREATE ON DATABASE ${(await h.owner.query("SELECT current_database() AS d")).rows[0].d} FROM ${attacker}`).catch(() => undefined);
+      await h.owner.query(`DROP SCHEMA IF EXISTS ${victim} CASCADE`).catch(() => undefined);
+    }
   });
 
   it("a PRE-EXISTING schema of the same name, even one with the right shape (the first draft's schema, owned by the administrator), is never adopted", async () => {

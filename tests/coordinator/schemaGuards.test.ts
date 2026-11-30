@@ -60,7 +60,8 @@ d("structural guards (raw SQL as the administrator)", () => {
   it("the quorum is enforced: AWAITING -> APPROVED without enough distinct approvals, and a SENSITIVE run with a single approver, are refused", async () => {
     const id = await run("AWAITING");
     expect(await refused(`UPDATE ${S()}.runs SET state = 'APPROVED', version = version + 1 WHERE run_id = $1`, [id])).toMatch(/0 active approval/);
-    expect(await refused(`UPDATE ${S()}.runs SET state = 'AWAITING_APPROVAL', required_approvals = 1, sensitivity = 'SENSITIVE', version = version + 1 WHERE run_id = $1`, [await run()])).toMatch(/violates check constraint/);
+    expect(await refused(`UPDATE ${S()}.runs SET state = 'AWAITING_APPROVAL', required_approvals = 1, sensitivity = 'SENSITIVE', action_digest = repeat('a', 64), version = version + 1 WHERE run_id = $1`, [await run()])).toMatch(/runs_check|violates check constraint/); // with every other column valid, ONLY the SENSITIVE => 2 rule can refuse this
+    expect(await refused(`UPDATE ${S()}.runs SET state = 'AWAITING_APPROVAL', required_approvals = 1, sensitivity = 'ORDINARY', version = version + 1 WHERE run_id = $1`, [await run()])).toMatch(/violates check constraint/); // and without a digest nothing can be awaiting
   });
 
   it("a REJECTED run needs a recorded, applied refusal: a silent rejection is refused", async () => {
@@ -70,7 +71,7 @@ d("structural guards (raw SQL as the administrator)", () => {
 
   it("the approval policy and the requester are immutable once set", async () => {
     const id = await run("AWAITING");
-    expect(await refused(`UPDATE ${S()}.runs SET required_approvals = 2, version = version + 1 WHERE run_id = $1`, [id])).toMatch(/policy .* is immutable/);
+    expect(await refused(`UPDATE ${S()}.runs SET required_approvals = 2, version = version + 1 WHERE run_id = $1`, [id])).toMatch(/immutable/);
     expect(await refused(`UPDATE ${S()}.runs SET requested_by = 'someone', version = version + 1 WHERE run_id = $1`, [id])).toMatch(/immutable/);
   });
 
@@ -80,16 +81,16 @@ d("structural guards (raw SQL as the administrator)", () => {
       [`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ($2, $1, 'RUN_APPROVED_DECIDED', '{}')`, [id, `e-${id}-${epoch}-${Math.random()}`]],
       [`UPDATE ${S()}.runs SET state = 'DECIDED', outcome = 'APPROVED', decided_fencing_epoch = ${epoch}, version = version + 1 WHERE run_id = $1`, [id]],
     ]);
-    expect(await attempt(1)).toMatch(/live claim of fencing epoch 1/); // no claim at all
+    expect(await attempt(1)).toMatch(/claim expired or was released/); // no claim at all
     const w1 = identity(id, "w1");
     const claim = await h.store.claimRun({ ...w1, leaseMs: 60_000 });
-    expect(await attempt(claim.fencingEpoch + 1)).toMatch(/live claim of fencing epoch 2/); // wrong epoch
+    expect(await attempt(claim.fencingEpoch + 1)).toMatch(/claim expired or was released/); // wrong epoch
     await h.forceExpire(id);
-    expect(await attempt(1)).toMatch(/live claim of fencing epoch 1/); // expired
+    expect(await attempt(1)).toMatch(/claim expired or was released/); // expired
     const w2 = identity(id, "w2");
     const again = await h.store.claimRun({ ...w2, leaseMs: 60_000 });
     await h.store.releaseClaim({ ...w2, fencingEpoch: again.fencingEpoch });
-    expect(await attempt(2)).toMatch(/live claim of fencing epoch 2/); // released
+    expect(await attempt(2)).toMatch(/claim expired or was released/); // released
   });
 
   it("a claim cannot be taken over while live, the epoch advances by exactly one, a released claim stays released, an expired claim cannot be renewed, a renewal never shortens", async () => {

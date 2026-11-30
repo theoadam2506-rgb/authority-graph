@@ -17,15 +17,15 @@
 import { readFileSync } from "node:fs";
 
 /**
- * Floor on the number of passed PostgreSQL tests: the count of the twenty-five
- * required suites below (3 + 15 + 14 + 21 + 2 + 28 + 1 + 8 + 9 + 13 + 2 + 8 + 3 + 14 + 13 = 154, plus the ten coordinator suites: 22 + 16 + 10 + 13 + 9 + 7 + 3 + 16 + 25 + 2 = 123). Raised from 30
+ * Floor on the number of passed PostgreSQL tests: the count of the twenty-six
+ * required suites below (3 + 15 + 14 + 21 + 2 + 28 + 1 + 8 + 9 + 13 + 2 + 8 + 3 + 14 + 13 = 154, plus the eleven coordinator suites: 30 + 16 + 10 + 13 + 17 + 7 + 3 + 18 + 29 + 2 + 9 = 154). Raised from 30
  * when the five redemption and proof suites were added to the job: the guard
  * used to require only the first three files, so dropping any of the later five
  * from the CI command went unnoticed. New tests may raise the real count;
  * `numPassedTests === numTotalTests` covers them. Never lower this floor
  * silently.
  */
-const MIN_PASSED_TESTS = 277;
+const MIN_PASSED_TESTS = 308;
 
 /**
  * The test files the PostgreSQL job must run, relative to the repository root.
@@ -59,6 +59,7 @@ const REQUIRED_TEST_FILES = [
   "tests/coordinator/exploits.test.ts",
   "tests/coordinator/install.test.ts",
   "tests/coordinator/policyDifferential.test.ts",
+  "tests/coordinator/policy.test.ts",
 ];
 
 const COUNT_FIELDS = ["numTotalTests", "numPassedTests", "numFailedTests", "numPendingTests", "numTodoTests"];

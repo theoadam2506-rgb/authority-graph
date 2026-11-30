@@ -1,7 +1,7 @@
 /** The store's transitions against PostgreSQL (through the SECURITY DEFINER API): policy, forbidden transitions, version control, idempotency, identifiers, limits. */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CoordinatorError, LIMITS, canonicalActorId } from "../../src/coordinator/index.js";
-import { REQUESTER, approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
+import { CoordinatorError, LIMITS, actionDigestOf, canonicalActorId, newClaimToken } from "../../src/coordinator/index.js";
+import { REQUESTER, actionOf, approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, digestOf, identity, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
@@ -249,15 +249,116 @@ d("transitions", () => {
     expect(JSON.stringify((await h.store.getOutbox(r))?.payload).length).toBeLessThan(4_000); // the refusal payload does not grow with the approvers
   });
 
-  it("B2: the decision log of a run is bounded, but a refusal still fits after the bound for the other kinds is reached", async () => {
+  it("B2: approvals/revocations and refusals are counted APART: spam of the former never blocks a refusal, before or after the run is terminal; exact bounds 1000 / 100", async () => {
     const r = id();
     await awaitingRun(h, r, "ORDINARY", 2);
-    const kinds = await Promise.all(Array.from({ length: LIMITS.maxDecisions + 5 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `n${i}`, kind: "REVOKE", reviewerId: "ghost" }).then(() => "ok", (e: CoordinatorError) => e.code)));
-    expect(kinds.filter((k) => k === "ok")).toHaveLength(LIMITS.maxDecisions);
-    expect(new Set(kinds.filter((k) => k !== "ok"))).toEqual(new Set(["DECISION_LIMIT"]));
-    expect(await h.store.recordDecision({ runId: r, decisionId: "no", kind: "REJECT", reviewerId: "carol" })).toMatchObject({ applied: true, run: { state: "REJECTED" } });
+    const codes = await Promise.all(Array.from({ length: LIMITS.maxDecisions + 5 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `n${i}`, kind: "REVOKE", reviewerId: "ghost" }).then(() => "ok", (e: CoordinatorError) => e.code)));
+    expect(codes.filter((k) => k === "ok")).toHaveLength(LIMITS.maxDecisions); // exactly 1000, not 999 and not 1001
+    expect(new Set(codes.filter((k) => k !== "ok"))).toEqual(new Set(["DECISION_LIMIT"]));
     expect(await code(h.store.recordDecision({ runId: r, decisionId: "yes", kind: "APPROVE", reviewerId: "alice" }))).toBe("DECISION_LIMIT"); // explicit, not silent
+    expect(await h.store.recordDecision({ runId: r, decisionId: "no", kind: "REJECT", reviewerId: "carol" })).toMatchObject({ applied: true, run: { state: "REJECTED" } }); // the refusal still fits
   }, 120_000);
+
+  it("B2: after the run is DECIDED, 1000 spam approvals do not make a late refusal fail; refusals themselves are bounded at exactly 100", async () => {
+    const r = id();
+    await approvedRun(h, r);
+    const w = identity(r, "w");
+    const c = await h.store.claimRun({ ...w, leaseMs: 60_000 });
+    await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch });
+    const spam = await Promise.all(Array.from({ length: LIMITS.maxDecisions + 3 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `sp${i}`, kind: "APPROVE", reviewerId: "alice" }).then(() => "ok", (e: CoordinatorError) => e.code)));
+    expect(spam.filter((x) => x === "DECISION_LIMIT").length).toBeGreaterThan(0); // the log is full of non-refusals (the 1 real approval + spam up to the bound)
+    const late = await h.store.recordDecision({ runId: r, decisionId: "late-1", kind: "REJECT", reviewerId: "carol" });
+    expect(late).toMatchObject({ applied: false, lateRefusal: true, outboxEventId: `coordinator:v1:${r}:RUN_LATE_REFUSAL:late-1` });
+    const more = await Promise.all(Array.from({ length: LIMITS.maxRefusals + 2 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `rf${i}`, kind: "REJECT", reviewerId: "carol" }).then(() => "ok", (e: CoordinatorError) => e.code)));
+    expect(more.filter((x) => x === "ok")).toHaveLength(LIMITS.maxRefusals - 1); // 100 refusals in total, the first being late-1
+    expect(more.filter((x) => x === "DECISION_LIMIT")).toHaveLength(3);
+  }, 180_000);
+
+  it("B4: a revocation by an approver AFTER the decision gets its own durable event (the approvers of the decision event are a snapshot); a revocation by a stranger does not", async () => {
+    const r = id();
+    await approvedRun(h, r);
+    const w = identity(r, "w");
+    const c = await h.store.claimRun({ ...w, leaseMs: 60_000 });
+    await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch });
+    const rev = await h.store.recordDecision({ runId: r, decisionId: "rv", kind: "REVOKE", reviewerId: "alice", reason: "second thoughts" });
+    expect(rev).toMatchObject({ applied: false, lateRefusal: false, disposition: "NOT_APPLIED:RUN_ALREADY_DECIDED", outboxEventId: `coordinator:v1:${r}:RUN_LATE_REVOCATION:rv` });
+    expect((await h.store.listOutbox(r)).map((e) => e.kind)).toEqual(["RUN_APPROVED_DECIDED", "RUN_LATE_REVOCATION"]);
+    expect((await h.store.listOutbox(r))[1]?.payload).toMatchObject({ outcome: "LATE_REVOCATION", revokedBy: "alice", cancelsEffect: false, decidedFencingEpoch: c.fencingEpoch, actionDigest: digestOf(r) });
+    expect((await h.store.getOutbox(r))?.payload).toMatchObject({ approvers: ["alice"] }); // the snapshot is not edited
+    expect(await h.store.recordDecision({ runId: r, decisionId: "rv", kind: "REVOKE", reviewerId: "alice", reason: "second thoughts" })).toMatchObject({ replay: true, outboxEventId: rev.outboxEventId });
+    expect(await h.store.recordDecision({ runId: r, decisionId: "stranger", kind: "REVOKE", reviewerId: "mallory" })).toMatchObject({ applied: false, outboxEventId: undefined });
+    expect(await h.store.listOutbox(r)).toHaveLength(2);
+  });
+
+  it("only the requester may abort a run (another actor is NOT_REQUESTER and nothing changes)", async () => {
+    const r = id();
+    await approvedRun(h, r);
+    expect(await code(h.store.abortRun({ runId: r, actor: "mallory" }))).toBe("NOT_REQUESTER");
+    expect((await h.store.getRun(r))?.state).toBe("APPROVED");
+    expect((await h.store.abortRun({ runId: r, actor: REQUESTER, reason: "mine" })).run.state).toBe("ABORTED");
+  });
+
+  it("the action is bound to the approval: the digest is fixed at request time, immutable, a retry must present the same one, and a completion with another action is ACTION_MISMATCH", async () => {
+    const r = id();
+    await h.store.createRun({ runId: r, requestedBy: REQUESTER });
+    const approved = actionOf(r);
+    await h.store.requestApproval({ runId: r, actor: REQUESTER, sensitivity: "ORDINARY", actionDigest: actionDigestOf(approved) });
+    expect((await h.store.getRun(r))?.actionDigest).toBe(actionDigestOf(approved));
+    expect(await code(h.store.requestApproval({ runId: r, actor: REQUESTER, sensitivity: "ORDINARY", actionDigest: actionDigestOf("something else") }))).toBe("ILLEGAL_TRANSITION");
+    expect((await h.store.requestApproval({ runId: r, actor: REQUESTER, sensitivity: "ORDINARY", actionDigest: actionDigestOf(approved) })).replay).toBe(true);
+    for (const bad of ["", "ABC", "a".repeat(63), "A".repeat(64), "g".repeat(64)]) expect(await code(h.store.requestApproval({ runId: r, actor: REQUESTER, sensitivity: "ORDINARY", actionDigest: bad })), bad).toBe("INVALID_INPUT");
+    await h.store.recordDecision({ runId: r, decisionId: "a", kind: "APPROVE", reviewerId: "alice" });
+    const w = identity(r, "w");
+    const c = await h.store.claimRun({ ...w, leaseMs: 60_000 });
+    expect(await code(h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, action: '{"action":"buy 1000 widgets"}', result: {} }))).toBe("ACTION_MISMATCH");
+    expect(await code(h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, action: approved + " ", result: {} }))).toBe("ACTION_MISMATCH"); // one byte more
+    expect((await h.store.getRun(r))?.state).toBe("APPROVED");
+    const done = await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, action: approved, result: { ok: 1 } });
+    expect(done.outbox.payload).toMatchObject({ actionDigest: actionDigestOf(approved), requestedBy: REQUESTER, fencingEpoch: c.fencingEpoch });
+    expect(await code(h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, action: '{"action":"other"}', result: { ok: 1 } }))).toBe("ACTION_MISMATCH"); // a replay with another action is refused too
+    expect(h.owner.query(`UPDATE ${h.schema}.runs SET action_digest = repeat('0', 64), version = version + 1 WHERE run_id = $1`, [r])).rejects.toThrow(/illegal transition|immutable/); // and the owner side cannot move it either (terminal run)
+  });
+
+  it("the action digest is immutable even while the run is alive (trigger, as the administrator)", async () => {
+    const r = id();
+    await awaitingRun(h, r);
+    await expect(h.owner.query(`UPDATE ${h.schema}.runs SET action_digest = repeat('0', 64), version = version + 1 WHERE run_id = $1`, [r])).rejects.toThrow(/immutable/);
+  });
+
+  it("ids cannot contain ':' (so colon-separated event ids are injective: run `a` + decision `b:RUN_REJECTED` can never collide with run `a:RUN_LATE_REFUSAL:b`)", async () => {
+    expect(await code(h.store.createRun({ runId: "a:RUN_LATE_REFUSAL:b", requestedBy: REQUESTER }))).toBe("INVALID_INPUT");
+    const r = id();
+    await approvedRun(h, r);
+    expect(await code(h.store.recordDecision({ runId: r, decisionId: "b:RUN_REJECTED", kind: "APPROVE", reviewerId: "x" }))).toBe("INVALID_INPUT");
+    expect(await code(h.store.claimRun({ runId: r, workerId: "w:1", claimToken: newClaimToken(), leaseMs: 1000 }))).toBe("INVALID_INPUT");
+  });
+
+  it("the opaque `result` is STRICT JSON: BigInt, cycles, NaN/Infinity, undefined inside a structure, Date/Map/Set/class instances, NUL, lone surrogates, absurd depth and oversize are INVALID_INPUT (never silently rewritten); a top-level undefined means null", async () => {
+    const r = id();
+    await approvedRun(h, r);
+    const w = identity(r, "w");
+    const c = await h.store.claimRun({ ...w, leaseMs: 60_000 });
+    const cyc: Record<string, unknown> = {}; cyc.self = cyc;
+    let deep: unknown = 1; for (let i = 0; i < 70; i++) deep = [deep];
+    const bad: [string, unknown][] = [["bigint", 10n], ["cycle", cyc], ["NaN", { n: Number.NaN }], ["Infinity", [Infinity]], ["nested undefined", { a: undefined }], ["Date", new Date()], ["Map", new Map()], ["Set", new Set()], ["class", new (class X { a = 1 })()], ["NUL", "a\u0000b"], ["lone surrogate", "\ud800"], ["deep", deep], ["function", () => 1], ["symbol", Symbol("s")], ["oversize", "x".repeat(LIMITS.maxClientResultBytes + 1)]];
+    for (const [name, value] of bad) expect(await code(h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, result: value })), name).toBe("INVALID_INPUT");
+    expect(await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, result: cyc }).catch((e: Error) => e.message), "a cycle is reported as a cycle (not as mere depth)").toMatch(/cycle/);
+    expect((await h.store.getRun(r))?.state).toBe("APPROVED");
+    const big = Array.from({ length: 10_000 }, (_, i) => i % 10); // ~20 KB compact, ~30 KB as jsonb text: accepted by the client AND the database
+    expect((await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, result: { big } })).state).toBe("DECIDED");
+    const r2 = id();
+    await approvedRun(h, r2);
+    const w2 = identity(r2, "w");
+    const c2 = await h.store.claimRun({ ...w2, leaseMs: 60_000 });
+    expect((await h.store.completeDecision({ ...w2, fencingEpoch: c2.fencingEpoch })).outbox.payload).toMatchObject({ result: null });
+    expect((await h.store.completeDecision({ ...w2, fencingEpoch: c2.fencingEpoch, result: null })).replay).toBe(true); // undefined and null are the same on purpose, and nothing else collapses
+  });
+
+  it("canonicalActorId refuses non-ASCII input instead of folding it (the Kelvin sign U+212A would lowercase to 'k')", () => {
+    expect(() => canonicalActorId("\u212Aate")).toThrow(/non-ASCII/);
+    expect(() => canonicalActorId("caf\u00e9")).toThrow(/non-ASCII/);
+    expect(canonicalActorId("KATE")).toBe("kate");
+  });
 
   it("reviewer identities are labelled as host assertions in every stored decision", async () => {
     const r = id();

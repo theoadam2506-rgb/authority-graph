@@ -12,8 +12,7 @@ import { Pool as PgPool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BEGIN_READ_COMMITTED } from "../../src/storage/postgresEventStore.js";
 import { TEST_POOL_MAX, trackPool } from "../storage/pgTestSchema.js";
-import { CoordinatorStore } from "../../src/coordinator/index.js";
-import { REQUESTER, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
+import { REQUESTER, TestStore, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 
@@ -29,7 +28,7 @@ describe.skipIf(!available)("explicit READ COMMITTED", () => {
       const probe = await raw.reviewer.connect(); await probe.query("BEGIN"); expect((await probe.query("SHOW transaction_isolation")).rows[0].transaction_isolation).toBe("repeatable read"); await probe.query("ROLLBACK"); probe.release();
       const begins: string[] = [];
       const recording = (pool: Pool): Pool => new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/^\s*BEGIN/.test(text)) begins.push(text.trim()); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
-      const store = new CoordinatorStore({ requester: recording(raw.requester), reviewer: recording(raw.reviewer), worker: recording(raw.worker), dispatcher: recording(raw.dispatcher), reader: raw.reader }, { schema: h.schema });
+      const store = new TestStore({ requester: recording(raw.requester), reviewer: recording(raw.reviewer), worker: recording(raw.worker), dispatcher: recording(raw.dispatcher), reader: raw.reader }, { schema: h.schema });
       const r = "iso-1";
       await store.createRun({ runId: r, requestedBy: REQUESTER });
       await store.requestApproval({ runId: r, actor: REQUESTER, sensitivity: "ORDINARY", requiredApprovals: 2 });
