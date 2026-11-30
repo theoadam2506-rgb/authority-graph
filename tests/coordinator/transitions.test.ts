@@ -269,9 +269,10 @@ d("transitions", () => {
     expect(spam.filter((x) => x === "DECISION_LIMIT").length).toBeGreaterThan(0); // the log is full of non-refusals (the 1 real approval + spam up to the bound)
     const late = await h.store.recordDecision({ runId: r, decisionId: "late-1", kind: "REJECT", reviewerId: "carol" });
     expect(late).toMatchObject({ applied: false, lateRefusal: true, outboxEventId: `coordinator:v1:${r}:RUN_LATE_REFUSAL:late-1` });
-    const more = await Promise.all(Array.from({ length: LIMITS.maxRefusals + 2 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `rf${i}`, kind: "REJECT", reviewerId: "carol" }).then(() => "ok", (e: CoordinatorError) => e.code)));
-    expect(more.filter((x) => x === "ok")).toHaveLength(LIMITS.maxRefusals - 1); // 100 refusals in total, the first being late-1
-    expect(more.filter((x) => x === "DECISION_LIMIT")).toHaveLength(3);
+    const more = await Promise.all(Array.from({ length: LIMITS.maxRefusals + 2 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `rf${i}`, kind: "REJECT", reviewerId: "carol" }).then((x) => x.disposition, (e: CoordinatorError) => e.code)));
+    expect(more.filter((x) => x === "NOT_APPLIED:RUN_ALREADY_DECIDED")).toHaveLength(LIMITS.maxRefusals - 1); // 100 refusal ROWS in total, the first being late-1
+    expect(more.filter((x) => x === "NOT_RECORDED:REFUSAL_BUDGET_EXHAUSTED")).toHaveLength(3); // the rest: never an error, never lost — they raise the latch
+    expect((await h.store.getRun(r))?.lateRefusalCount).toBe(LIMITS.maxRefusals + 3); // 1 + 101 refusals, every one counted
   }, 180_000);
 
   it("B4: a revocation by an approver AFTER the decision gets its own durable event (the approvers of the decision event are a snapshot); a revocation by a stranger does not", async () => {
@@ -316,7 +317,7 @@ d("transitions", () => {
     const done = await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, action: approved, result: { ok: 1 } });
     expect(done.outbox.payload).toMatchObject({ actionDigest: actionDigestOf(approved), requestedBy: REQUESTER, fencingEpoch: c.fencingEpoch });
     expect(await code(h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch, action: '{"action":"other"}', result: { ok: 1 } }))).toBe("ACTION_MISMATCH"); // a replay with another action is refused too
-    expect(h.owner.query(`UPDATE ${h.schema}.runs SET action_digest = repeat('0', 64), version = version + 1 WHERE run_id = $1`, [r])).rejects.toThrow(/illegal transition|immutable/); // and the owner side cannot move it either (terminal run)
+    expect(h.owner.query(`UPDATE ${h.schema}.runs SET action_digest = repeat('0', 64), version = version + 1 WHERE run_id = $1`, [r])).rejects.toThrow(/DECIDED run only accepts|illegal transition|immutable/); // and the owner side cannot move it either (terminal run)
   });
 
   it("the action digest is immutable even while the run is alive (trigger, as the administrator)", async () => {

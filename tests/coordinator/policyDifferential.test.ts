@@ -16,7 +16,7 @@ function prng(seed: number): () => number {
   return () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 
-interface Model { state: RunState; version: number; required?: 1 | 2; active: string[]; claim?: (ReturnType<typeof identity> & { epoch: number }) | undefined; decisions: number; events: number }
+interface Model { lateRefusals: number; lateRevocations: number; state: RunState; version: number; required?: 1 | 2; active: string[]; claim?: (ReturnType<typeof identity> & { epoch: number }) | undefined; decisions: number; events: number }
 
 d("SQL policy == reference model", () => {
   let h: CoordinatorHarness;
@@ -31,7 +31,7 @@ d("SQL policy == reference model", () => {
       const rnd = prng(seed * 7919);
       const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
       const run = `diff-${seed}`;
-      const m: Model = { state: "PENDING", version: 0, active: [], decisions: 0, events: 0 };
+      const m: Model = { lateRefusals: 0, lateRevocations: 0, state: "PENDING", version: 0, active: [], decisions: 0, events: 0 };
       await h.store.createRun({ runId: run, requestedBy: REQUESTER });
       for (let step = 0; step < 25; step++) {
         const ctx = `seed ${seed} step ${step} (${m.state} v${m.version} approvers=[${m.active}])`;
@@ -73,8 +73,8 @@ d("SQL policy == reference model", () => {
             if (kind === "APPROVE") m.active = [...m.active, reviewerId].sort();
             if (kind === "REVOKE") m.active = m.active.filter((x) => x !== reviewerId);
             if (expected.nextState === "REJECTED") m.events++;
-          } else if (kind === "REJECT" && m.state === "DECIDED") m.events++; // the late-refusal event
-          else if (kind === "REVOKE" && m.state === "DECIDED" && wasActive) m.events++; // the late-revocation event
+          } else if (kind === "REJECT" && m.state === "DECIDED") { m.events++; m.version++; m.lateRefusals++; } // the late-refusal event, and the latch (one version bump)
+          else if (kind === "REVOKE" && m.state === "DECIDED" && wasActive) { m.events++; m.version++; m.lateRevocations++; } // the late-revocation event, and the latch
           m.state = expected.nextState;
           expect(got.outboxEventId !== undefined, ctx).toBe((expected.applied && expected.nextState === "REJECTED") || (kind === "REJECT" && !expected.applied && expected.disposition === "NOT_APPLIED:RUN_ALREADY_DECIDED") || (kind === "REVOKE" && m.state === "DECIDED" && wasActive));
         }
@@ -82,6 +82,7 @@ d("SQL policy == reference model", () => {
         const real = await h.store.getRun(run);
         expect(real?.state, ctx).toBe(m.state);
         expect(real?.version, ctx).toBe(m.version);
+        expect([real?.lateRefusalCount, real?.lateRevocationCount], ctx).toEqual([m.lateRefusals, m.lateRevocations]);
         expect((await h.store.listDecisions(run)).length, ctx).toBe(m.decisions);
         expect((await h.store.listOutbox(run)).length, ctx).toBe(m.events);
         const approvers = (await h.owner.query(`SELECT array_agg(a ORDER BY a) AS ids FROM ${h.schema}.active_approver_ids($1) a`, [run])).rows[0].ids ?? [];

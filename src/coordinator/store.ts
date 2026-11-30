@@ -17,7 +17,7 @@ import type { DecisionKind, Disposition, RunState, Sensitivity } from "./policy.
 
 export type CoordinatorErrorCode =
   | "INVALID_INPUT" | "RUN_NOT_FOUND" | "RUN_EXISTS" | "NOT_REQUESTER" | "ILLEGAL_TRANSITION" | "POLICY_MISMATCH" | "VERSION_CONFLICT" | "NOT_CLAIMABLE" | "CLAIM_HELD"
-  | "STALE_FENCING" | "CLAIM_EXPIRED" | "DECISION_ID_REUSED" | "DECISION_LIMIT" | "PAYLOAD_MISMATCH" | "ACTION_MISMATCH" | "EVENT_NOT_FOUND" | "NO_ATTEMPT"
+  | "STALE_FENCING" | "CLAIM_EXPIRED" | "DECISION_ID_REUSED" | "DECISION_LIMIT" | "PAYLOAD_MISMATCH" | "ACTION_MISMATCH" | "BLOCKED_BY_LATE_SIGNAL" | "EVENT_NOT_FOUND" | "NO_ATTEMPT"
   | "LOCK_TIMEOUT" | "STATEMENT_TIMEOUT" | "CLIENT_TIMEOUT" | "STORAGE_REJECTED" | "COMMIT_UNCERTAIN";
 
 /** Messages are deliberately generic: no identifier, holder or epoch of another party is ever put in an error message (it may be forwarded to a client). The raw database error stays in `cause`. */
@@ -39,6 +39,10 @@ export interface RunRecord {
   readonly actionDigest: string | undefined;
   readonly outcome: "APPROVED" | "REJECTED" | undefined;
   readonly decidedFencingEpoch: number | undefined;
+  /** Refusals that arrived AFTER the decision, rows or not (a latch: monotonic, never subject to a row budget). */
+  readonly lateRefusalCount: number;
+  /** Revocations by an approver that arrived AFTER the decision (same latch). */
+  readonly lateRevocationCount: number;
 }
 export interface DecisionRecord {
   readonly seq: number;
@@ -129,9 +133,9 @@ function strictJson(value: unknown): string {
   return text;
 }
 
-interface RunRow { run_id: string; requested_by: string; state: RunState; version: string; required_approvals: number | null; sensitivity: Sensitivity | null; action_digest: string | null; outcome: "APPROVED" | "REJECTED" | null; decided_fencing_epoch: string | null }
+interface RunRow { run_id: string; requested_by: string; state: RunState; version: string; required_approvals: number | null; sensitivity: Sensitivity | null; action_digest: string | null; outcome: "APPROVED" | "REJECTED" | null; decided_fencing_epoch: string | null; late_refusal_count: number; late_revocation_count: number }
 function toRun(row: RunRow): RunRecord {
-  return { runId: row.run_id, requestedBy: row.requested_by, state: row.state, version: Number(row.version), requiredApprovals: row.required_approvals === null ? undefined : (row.required_approvals as 1 | 2), sensitivity: row.sensitivity ?? undefined, actionDigest: row.action_digest ?? undefined, outcome: row.outcome ?? undefined, decidedFencingEpoch: row.decided_fencing_epoch === null ? undefined : Number(row.decided_fencing_epoch) };
+  return { runId: row.run_id, requestedBy: row.requested_by, state: row.state, version: Number(row.version), requiredApprovals: row.required_approvals === null ? undefined : (row.required_approvals as 1 | 2), sensitivity: row.sensitivity ?? undefined, actionDigest: row.action_digest ?? undefined, outcome: row.outcome ?? undefined, decidedFencingEpoch: row.decided_fencing_epoch === null ? undefined : Number(row.decided_fencing_epoch), lateRefusalCount: row.late_refusal_count, lateRevocationCount: row.late_revocation_count };
 }
 interface DecisionRow { seq: string; run_id: string; decision_id: string; kind: DecisionKind; reviewer_id: string; identity_assurance: "HOST_ASSERTED"; reason: string | null; applied: boolean; disposition: Disposition; state_before: RunState; state_after: RunState }
 interface OutboxRow { seq: string; event_id: string; run_id: string; kind: OutboxKind; payload: unknown; status: "PENDING" | "DISPATCHED"; attempts: number }
@@ -195,6 +199,19 @@ export class CoordinatorStore {
     const r = await this.pools.reader.query<{ run_id: string; worker_id: string; fencing_epoch: string; lease_expires_at: Date; released: boolean }>(`SELECT run_id, worker_id, fencing_epoch, lease_expires_at, released FROM ${this.S}.claims WHERE run_id = $1`, [str(runId, "runId")]);
     const row = r.rows[0];
     return row === undefined ? undefined : { runId: row.run_id, workerId: row.worker_id, fencingEpoch: Number(row.fencing_epoch), leaseExpiresAt: row.lease_expires_at, released: row.released };
+  }
+  /**
+   * What a dispatcher MUST read, again, right before it acts on a decision (it is not a lock: the answer can be stale one instant later — see the limits in COORDINATOR_STORAGE.md). `blocked`
+   * is true when the run is not DECIDED/APPROVED, or when any refusal or approver revocation arrived after the decision — whether or not the log still had room to store it as a row.
+   * Absence of a run is blocked too: an unknown run authorizes nothing.
+   */
+  async dispatchGate(runId: string): Promise<{ blocked: boolean; reason: "OK" | "NO_SUCH_RUN" | "NOT_DECIDED_APPROVED" | "LATE_REFUSAL" | "LATE_REVOCATION"; run: RunRecord | undefined }> {
+    const run = await this.getRun(runId);
+    if (run === undefined) return { blocked: true, reason: "NO_SUCH_RUN", run };
+    if (run.state !== "DECIDED" || run.outcome !== "APPROVED") return { blocked: true, reason: "NOT_DECIDED_APPROVED", run };
+    if (run.lateRefusalCount > 0) return { blocked: true, reason: "LATE_REFUSAL", run };
+    if (run.lateRevocationCount > 0) return { blocked: true, reason: "LATE_REVOCATION", run };
+    return { blocked: false, reason: "OK", run };
   }
   /** The decision event of a run (RUN_APPROVED_DECIDED or RUN_REJECTED). Late refusals are listed by `listOutbox`. */
   async getOutbox(runId: string): Promise<OutboxRecord | undefined> {
@@ -371,7 +388,7 @@ function lease(v: unknown): number {
   return v;
 }
 
-const DOMAIN_CODES = new Set<CoordinatorErrorCode>(["INVALID_INPUT", "RUN_NOT_FOUND", "RUN_EXISTS", "NOT_REQUESTER", "ILLEGAL_TRANSITION", "POLICY_MISMATCH", "VERSION_CONFLICT", "NOT_CLAIMABLE", "CLAIM_HELD", "STALE_FENCING", "CLAIM_EXPIRED", "DECISION_ID_REUSED", "DECISION_LIMIT", "PAYLOAD_MISMATCH", "ACTION_MISMATCH", "EVENT_NOT_FOUND", "NO_ATTEMPT"]);
+const DOMAIN_CODES = new Set<CoordinatorErrorCode>(["INVALID_INPUT", "RUN_NOT_FOUND", "RUN_EXISTS", "NOT_REQUESTER", "ILLEGAL_TRANSITION", "POLICY_MISMATCH", "VERSION_CONFLICT", "NOT_CLAIMABLE", "CLAIM_HELD", "STALE_FENCING", "CLAIM_EXPIRED", "DECISION_ID_REUSED", "DECISION_LIMIT", "PAYLOAD_MISMATCH", "ACTION_MISMATCH", "BLOCKED_BY_LATE_SIGNAL", "EVENT_NOT_FOUND", "NO_ATTEMPT"]);
 const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code === "57P01" || code === "57P02" || code === "57P03";
 
 /**

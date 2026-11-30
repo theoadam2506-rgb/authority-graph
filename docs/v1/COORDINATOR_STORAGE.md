@@ -12,6 +12,32 @@ Scope: **schema and storage only**, in an isolated module `src/coordinator/`. No
 * **An outbox event is never a proof that Authority authorized anything.** See "What an outbox event is, and what a dispatcher must verify".
 * No snapshot protection, no reconciliation of external effects, no delivery of the outbox. No exactly-once claim.
 
+## Blocking limits for real effects (what #51 cannot guarantee)
+
+These are **blocking limits for real effects**: until each is closed by a later PR (and reviewed), no real external effect may be driven from this module, and nothing may be described as a production approval flow.
+
+| # | Invariant that is NOT guaranteed here | Why | What closes it |
+|---|---|---|---|
+| L1 | That a reviewer is who they claim to be | reviewer ids are host assertions; the SQL roles separate duties, not people; a holder of the reviewer role can assert any id (tests named `KNOWN LIMIT`) | OIDC authentication of approvers, bound to the approval (PR 3 of the plan) |
+| L2 | That a reviewer is ENTITLED to approve this class of operation | no entitlement model | OIDC claims mapped by a policy (PR 3) |
+| L3 | That a decision corresponds to an effective Authority authorization | no link to any Authority ticket, capability or event; `result` is worker-written opaque data | the dispatcher PR (PR 1) must verify the Authority authorization itself |
+| L4 | That no refusal or revocation can arrive between the dispatcher's last check and the external effect | an external effect cannot be made atomic with a database transaction; `dispatchGate` and the refused attempt close the window up to the attempt, not after it | idempotent / reversible / reconcilable effects and a provider-side compare-and-set (PR 2) |
+| L5 | That an effect already engaged can be called back | a late refusal is recorded durably (`cancelsEffect: false`), the run's latch is raised, nothing is undone | reconciliation of uncertain effects (PR 2) |
+| L6 | That a paused or fenced-out worker did not already act | fencing protects database writes only | the fencing epoch travelling with the effect (PR 2) |
+| L7 | That the requester classified the operation correctly (ORDINARY vs SENSITIVE) | chosen by the requester role | a policy owned outside the requester (PR 3) |
+| L8 | That the approvers saw the action whose digest was approved | the digest binds the completion to the approved bytes, not the approvers to the screen | the host UI + authenticated approvals (PR 3) |
+
+**This module is NOT an approval system for production**, and this document, the code and the tests deliberately say so everywhere.
+
+### Late signals: the latch, the gate and the saturation policy
+
+A refusal, or a revocation by an approver, that arrives AFTER the decision cannot undo it, but it must never be lost, never fail, and never let the decision go on as if nothing had happened:
+* it raises a **latch** on the run (`late_refusal_count`, `late_revocation_count`: monotonic counters, only a DECIDED run can carry them, the guard trigger accepts nothing else than "+1 at a time"), in the SAME transaction as its decision row and its durable event;
+* the latch is **not subject to any row budget**: when the refusal budget (100 rows) or the approval/revocation budget (1000 rows) is exhausted, the signal is answered explicitly (`NOT_RECORDED:REFUSAL_BUDGET_EXHAUSTED` / `…REVOCATION…`), stores no row and no event, **and still raises the latch** — never an error, never silence;
+* `dispatchGate(runId)` is what a dispatcher reads right before it acts: it is `blocked` for an unknown run, a run that is not DECIDED/APPROVED, or any non-zero latch; and `outbox_record_attempt` **refuses** (`BLOCKED_BY_LATE_SIGNAL`) to record an attempt for the decision event of a contested run, atomically with the signal (the signal takes the run lock; the attempt reads it under a share lock).
+  A dispatcher that records an attempt BEFORE it acts is therefore stopped by the database, not only by its own discipline; `markOutboxDispatched` is never refused (a delivered effect is a fact, and hiding it would invite a second delivery).
+* **Limits, stated plainly**: a signal committed after the attempt cannot stop an effect that is about to run or has run; the gate is advisory the instant after it is read. A dispatcher MUST re-check the gate immediately before acting, MUST make the effect idempotent/reconcilable, and MUST treat a contested run (`lateRefusalCount`/`lateRevocationCount` > 0) as a reconciliation case. A retry of an overflowed signal after a lost acknowledgement counts twice (the counter has no idempotency key; the rows do).
+
 ## Security model
 
 One dedicated schema (`authority_coordinator` by default), **owned by a dedicated OWNER role** that is `NOLOGIN`, not superuser, and never used by the application (the installer refuses any other kind of
@@ -92,12 +118,13 @@ is opaque JSON supplied by whoever held the claim. `RUN_APPROVED_DECIDED` means 
 7. note that a revoke-then-re-approve cycle keeps the same claim and epoch (the claim is not invalidated, only made unusable while the run is not APPROVED): a worker told to stop by a failed renewal can resume after re-approval.
 Nothing in this PR performs, schedules or authorizes an effect: the module itself calls no network, process or file API (its only I/O is through the database pools its caller hands it).
 
-## Tests (PostgreSQL 16; all in the `PostgreSQL 16` CI job; guard floor 154 → 308)
+## Tests (PostgreSQL 16; all in the `PostgreSQL 16` CI job; guard floor 154 → 327)
 
 | File (tests) | What it pins |
 |---|---|
 | `policy.test.ts` (9, no DB) | the reference policy as an exhaustive pure table |
 | `policyDifferential.test.ts` (2) | SQL `record_decision` == reference model over 750 seeded random steps (every disposition, state, version, approver set, event incl. late events) and at the approver bound |
+| `dispatchSafety.test.ts` (19) | between the decision and the effect: the latch, the gate, the refused attempt, the effect that cannot be called back (`KNOWN LIMIT`), saturation of the 100-refusal and 1000-row budgets (sequential and 150 concurrent refusals), transactionality of the latch, hostile role holders (impersonation of approvers, of the requester separation, forged refusals, worker imposters) and the honesty of the docs |
 | `exploits.test.ts` (18) | **the exploits reported against the first draft**: each is replayed against the draft's own schema (kept as a control fixture: it SUCCEEDS there) and against this schema as each of the five roles (REFUSED); then the function API under attack: role-family matrix, internal helpers, escalation attempts, shadowing/search_path, temporary tables named like types, injection strings, abusive arguments, pass-the-hash, the `KNOWN LIMIT` |
 | `install.test.ts` (29) | dedicated owner, distinct roles, audit, 17 kinds of tampering, catalog-fingerprint tampering (function body, CHECK, UNIQUE, index, config, default), role hardening, strict TEMP in a scratch database, a hostile pre-existing schema that must not run code as the administrator, pre-existing schemas never adopted, policy minimum |
 | `schemaGuards.test.ts` (16) | the second layer (triggers, constraints) with raw SQL as the administrator |
@@ -108,7 +135,7 @@ Nothing in this PR performs, schedules or authorizes an effect: the module itsel
 | `processes.test.ts` (7) | real OS processes: racing claimers, `SIGKILL` holding a lease, `SIGSTOP`/`SIGCONT` zombie fenced out, shared worker id, `SIGKILL` mid-transaction (blocked state read from the server, not guessed), a stuck lock turned into `LOCK_TIMEOUT`, 7 racing deciders |
 | `isolation.test.ts` (3) | explicit READ COMMITTED on a REPEATABLE READ pool; module boundary |
 
-Mutations (`scripts/coordinator-mutation-check.sh`, a CI step): 101 mutants over the store, the reference policy, the SQL functions, the SQL structure, the grants, the installer and the audit; every one must be killed. The run disables the harness's own audit precondition
+Mutations (`scripts/coordinator-mutation-check.sh`, a CI step): 112 mutants over the store, the reference policy, the SQL functions, the SQL structure, the grants, the installer and the audit; every one must be killed. The run disables the harness's own audit precondition
 (`COORDINATOR_TEST_NO_AUDIT=1`) so that a mutant is killed by a behaviour test, not hidden behind a setup failure. The test harness also cleans up its schema and roles when setup fails. Every test pool is capped at the connection budget (`docs/v1/PG_CONNECTION_BUDGET.md`).
 Timing: expiry is forced by the administrator wherever a test is about what happens after it, blocked states are read from `pg_stat_activity`, and the few tests that straddle the real expiry assert invariants only (they pass vacuously on a very slow machine rather than flake).
 

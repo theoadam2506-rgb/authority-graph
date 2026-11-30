@@ -30,7 +30,10 @@ export type Disposition =
   | "NOT_APPLIED:ALREADY_APPROVED"
   | "NOT_APPLIED:NO_ACTIVE_APPROVAL"
   | "NOT_APPLIED:REQUESTER_CANNOT_APPROVE"
-  | "NOT_APPLIED:APPROVER_LIMIT";
+  | "NOT_APPLIED:APPROVER_LIMIT"
+  /** The row budget was exhausted: nothing was stored as a row, but the run's late-signal latch WAS raised (when the run is DECIDED). Never an error. */
+  | "NOT_RECORDED:REFUSAL_BUDGET_EXHAUSTED"
+  | "NOT_RECORDED:REVOCATION_BUDGET_EXHAUSTED";
 
 export interface PolicyInput {
   readonly state: RunState;

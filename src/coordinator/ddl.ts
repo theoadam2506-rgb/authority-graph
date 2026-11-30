@@ -82,6 +82,10 @@ CREATE TABLE ${S}.runs (
   action_digest text CHECK (action_digest ~ '^[0-9a-f]{64}$'),
   outcome text CHECK (outcome IN ('APPROVED','REJECTED')),
   decided_fencing_epoch bigint CHECK (decided_fencing_epoch >= 1),
+  -- LATCH: how many refusals / revocations by an approver arrived AFTER the decision. Monotonic, saturating, never subject to any row budget: it is what a dispatcher reads to know that the
+  -- decision is contested, even when the log of late refusals is full. Only a DECIDED run can have a non-zero value.
+  late_refusal_count integer NOT NULL DEFAULT 0 CHECK (late_refusal_count >= 0),
+  late_revocation_count integer NOT NULL DEFAULT 0 CHECK (late_revocation_count >= 0),
   aborted_by text CHECK (aborted_by ~ '${ACTOR_RE}'),
   abort_reason text CHECK (char_length(abort_reason) <= 2000),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -89,6 +93,7 @@ CREATE TABLE ${S}.runs (
   CHECK (state NOT IN ('AWAITING_APPROVAL','APPROVED','DECIDED') OR (required_approvals IS NOT NULL AND sensitivity IS NOT NULL AND action_digest IS NOT NULL)),
   CHECK (sensitivity IS DISTINCT FROM 'SENSITIVE' OR required_approvals = 2),
   CHECK ((state = 'DECIDED') = (decided_fencing_epoch IS NOT NULL)),
+  CHECK (state = 'DECIDED' OR (late_refusal_count = 0 AND late_revocation_count = 0)),
   CHECK (outcome IS NOT DISTINCT FROM (CASE state WHEN 'DECIDED' THEN 'APPROVED' WHEN 'REJECTED' THEN 'REJECTED' END)),
   CHECK ((state = 'ABORTED') = (aborted_by IS NOT NULL))
 );
@@ -205,7 +210,7 @@ $f$;
 
 -- The approvers are a SNAPSHOT taken at completion (a later revocation does not edit it: it becomes a RUN_LATE_REVOCATION event). The epoch and the requester travel with the event.
 CREATE FUNCTION ${S}.approved_payload(p_run text, p_required smallint, p_digest text, p_requested_by text, p_epoch bigint, p_result jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path = '' AS $f$
-  SELECT jsonb_build_object('runId', p_run, 'outcome', 'APPROVED', 'requiredApprovals', p_required, 'actionDigest', p_digest, 'requestedBy', p_requested_by, 'fencingEpoch', p_epoch,
+  SELECT jsonb_build_object('runId', p_run, 'outcome', 'APPROVED', 'requiredApprovals', p_required, 'actionDigest', p_digest, 'requestedBy', p_requested_by, 'fencingEpoch', p_epoch, 'approversAssurance', 'HOST_ASSERTED',
     'approvers', (SELECT coalesce(jsonb_agg(a.id ORDER BY a.id), '[]'::pg_catalog.jsonb) FROM ${S}.active_approver_ids(p_run) a(id)), 'result', coalesce(p_result, 'null'::pg_catalog.jsonb))
 $f$;
 
@@ -234,6 +239,17 @@ BEGIN
   END IF;
   IF NEW.version <> OLD.version + 1 THEN
     RAISE EXCEPTION 'coordinator: the version of run % must advance by exactly one (% -> %)', OLD.run_id, OLD.version, NEW.version USING ERRCODE = 'P0001';
+  END IF;
+  IF OLD.state = 'DECIDED' AND NEW.state = 'DECIDED' THEN
+    -- The ONLY change a DECIDED run accepts: a late refusal / revocation raising its latch counters (monotonic, one at a time, nothing else touched).
+    IF (NEW.late_refusal_count, NEW.late_revocation_count) = (OLD.late_refusal_count, OLD.late_revocation_count)
+       OR NEW.late_refusal_count NOT BETWEEN OLD.late_refusal_count AND OLD.late_refusal_count + 1 OR NEW.late_revocation_count NOT BETWEEN OLD.late_revocation_count AND OLD.late_revocation_count + 1
+       OR (NEW.late_refusal_count <> OLD.late_refusal_count AND NEW.late_revocation_count <> OLD.late_revocation_count)
+       OR (NEW.state, NEW.outcome, NEW.decided_fencing_epoch, NEW.required_approvals, NEW.sensitivity, NEW.action_digest) IS DISTINCT FROM (OLD.state, OLD.outcome, OLD.decided_fencing_epoch, OLD.required_approvals, OLD.sensitivity, OLD.action_digest) THEN
+      RAISE EXCEPTION 'coordinator: a DECIDED run only accepts a late-signal counter increment' USING ERRCODE = 'P0001';
+    END IF;
+    NEW.updated_at := clock_timestamp();
+    RETURN NEW;
   END IF;
   IF NOT (NEW.state = ANY (CASE OLD.state
       WHEN 'PENDING' THEN ARRAY['AWAITING_APPROVAL','REJECTED','ABORTED']
@@ -469,6 +485,7 @@ DECLARE
   v_disp pg_catalog.text;
   v_next pg_catalog.text;
   v_late pg_catalog.bool;
+  v_signal pg_catalog.bool;
   v_event pg_catalog.text;
   v_payload pg_catalog.jsonb;
 BEGIN
@@ -494,10 +511,6 @@ BEGIN
   END IF;
   IF p_expected IS NOT NULL AND p_expected <> r.version THEN PERFORM ${S}.fail('VERSION_CONFLICT', 'the run changed since it was read'); END IF;
 
-  -- Refusals are counted APART from approvals and revocations: a valid refusal never fails because of the number of earlier approvals (before or after the run is terminal).
-  SELECT count(*) FILTER (WHERE d.kind <> 'REJECT'), count(*) FILTER (WHERE d.kind = 'REJECT') INTO n_other, n_refusals FROM ${S}.decisions d WHERE d.run_id = p_run;
-  IF (p_kind <> 'REJECT' AND n_other >= ${L.maxDecisions}) OR (p_kind = 'REJECT' AND n_refusals >= ${L.maxRefusals}) THEN PERFORM ${S}.fail('DECISION_LIMIT', 'too many decisions recorded for this run'); END IF;
-
   active := ${S}.active_approvals(p_run);
   has_active := EXISTS (SELECT 1 FROM ${S}.active_approver_ids(p_run) a(id) WHERE a.id = p_reviewer);
   v_next := r.state;
@@ -518,6 +531,25 @@ BEGIN
   END IF;
   IF v_applied THEN v_disp := 'APPLIED'; END IF;
   v_late := p_kind = 'REJECT' AND NOT v_applied;
+  -- A SIGNAL is a refusal, or a revocation by an approver, that arrives after the decision. It must never be lost and never fail: it raises a latch on the run (counters, not rows) that a dispatcher reads.
+  v_signal := (p_kind = 'REJECT' AND r.state = 'DECIDED') OR (p_kind = 'REVOKE' AND r.state = 'DECIDED' AND has_active);
+
+  -- Approvals/revocations and refusals have SEPARATE row budgets: a valid refusal never fails because of the number of earlier approvals. When a budget is exhausted a SIGNAL still takes effect
+  -- through the latch (no row, no event, an explicit NOT_RECORDED answer); anything else is an explicit DECISION_LIMIT error and records nothing.
+  SELECT count(*) FILTER (WHERE d.kind <> 'REJECT'), count(*) FILTER (WHERE d.kind = 'REJECT') INTO n_other, n_refusals FROM ${S}.decisions d WHERE d.run_id = p_run;
+  IF p_kind = 'REJECT' AND n_refusals >= ${L.maxRefusals} THEN
+    IF v_signal THEN
+      UPDATE ${S}.runs SET late_refusal_count = least(late_refusal_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
+    END IF;
+    RETURN QUERY SELECT false, 'NOT_RECORDED:REFUSAL_BUDGET_EXHAUSTED'::pg_catalog.text, true, false, r.state, r.version, NULL::pg_catalog.text;
+    RETURN;
+  ELSIF p_kind = 'REVOKE' AND v_signal AND n_other >= ${L.maxDecisions} THEN
+    UPDATE ${S}.runs SET late_revocation_count = least(late_revocation_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
+    RETURN QUERY SELECT false, 'NOT_RECORDED:REVOCATION_BUDGET_EXHAUSTED'::pg_catalog.text, false, false, r.state, r.version, NULL::pg_catalog.text;
+    RETURN;
+  ELSIF p_kind <> 'REJECT' AND n_other >= ${L.maxDecisions} THEN
+    PERFORM ${S}.fail('DECISION_LIMIT', 'too many decisions recorded for this run');
+  END IF;
 
   INSERT INTO ${S}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, reason, applied, disposition, state_before, state_after)
   VALUES (p_run, p_decision, p_kind, p_reviewer, 'HOST_ASSERTED', p_reason, v_applied, v_disp, r.state, v_next);
@@ -525,7 +557,7 @@ BEGIN
   IF v_applied AND v_next = 'REJECTED' THEN
     -- The refusal and its outbox event are ONE transition. The payload is small by construction (no approver list): a valid refusal never fails for the number of earlier approvals.
     v_event := ${S}.decision_event_id(p_run, 'RUN_REJECTED');
-    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'REJECTED', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'reason', p_reason, 'requestedBy', r.requested_by,
+    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'REJECTED', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'rejectedByAssurance', 'HOST_ASSERTED', 'reason', p_reason, 'requestedBy', r.requested_by,
       'actionDigest', r.action_digest, 'requiredApprovals', r.required_approvals, 'stateWhenRefused', r.state, 'activeApprovalCount', active);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_REJECTED', v_payload);
     UPDATE ${S}.runs SET state = 'REJECTED', outcome = 'REJECTED', version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
@@ -534,15 +566,17 @@ BEGIN
   ELSIF v_late AND r.state = 'DECIDED' THEN
     -- A refusal after the decision cannot undo anything: it is recorded durably as its OWN event, and says so.
     v_event := ${S}.late_refusal_event_id(p_run, p_decision);
-    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REFUSAL', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'reason', p_reason, 'requestedBy', r.requested_by,
+    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REFUSAL', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'rejectedByAssurance', 'HOST_ASSERTED', 'reason', p_reason, 'requestedBy', r.requested_by,
       'actionDigest', r.action_digest, 'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_LATE_REFUSAL', v_payload);
+    UPDATE ${S}.runs SET late_refusal_count = least(late_refusal_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
   ELSIF p_kind = 'REVOKE' AND r.state = 'DECIDED' AND has_active THEN
     -- An approver withdraws after the decision: the approvers recorded in the decision event are a snapshot, so the withdrawal gets its own durable event.
     v_event := ${S}.late_revocation_event_id(p_run, p_decision);
-    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REVOCATION', 'decisionId', p_decision, 'revokedBy', p_reviewer, 'reason', p_reason, 'requestedBy', r.requested_by,
+    v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REVOCATION', 'decisionId', p_decision, 'revokedBy', p_reviewer, 'revokedByAssurance', 'HOST_ASSERTED', 'reason', p_reason, 'requestedBy', r.requested_by,
       'actionDigest', r.action_digest, 'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_LATE_REVOCATION', v_payload);
+    UPDATE ${S}.runs SET late_revocation_count = least(late_revocation_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
   END IF;
   RETURN QUERY SELECT v_applied, v_disp, v_late, false, r.state, r.version, v_event;
 END
@@ -671,15 +705,24 @@ BEGIN
 END
 $f$;
 
-CREATE FUNCTION ${S}.outbox_record_attempt(p_event text) RETURNS integer
+CREATE FUNCTION ${S}.outbox_record_attempt(p_event text) RETURNS pg_catalog.int4
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   n pg_catalog.int4;
+  o record;
+  r record;
 BEGIN
+  SELECT x.run_id, x.kind, x.status INTO o FROM ${S}.outbox x WHERE x.event_id = p_event;
+  IF NOT FOUND THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
+  -- Run row first (the lock order of every other function), then the event. A decision that has been contested after the fact (a late refusal or a late revocation) can no longer be ATTEMPTED:
+  -- a dispatcher that records an attempt before it acts is stopped here, atomically with the signal. (An attempt already recorded cannot be undone: see the limit on effects already engaged.)
+  SELECT x.late_refusal_count, x.late_revocation_count INTO r FROM ${S}.runs x WHERE x.run_id = o.run_id FOR SHARE;
+  IF o.kind = 'RUN_APPROVED_DECIDED' AND o.status = 'PENDING' AND (r.late_refusal_count > 0 OR r.late_revocation_count > 0) THEN
+    PERFORM ${S}.fail('BLOCKED_BY_LATE_SIGNAL', 'the decision was contested after it was taken: do not act on it');
+  END IF;
   UPDATE ${S}.outbox SET attempts = attempts + 1 WHERE event_id = p_event AND status = 'PENDING' RETURNING attempts INTO n;
   IF n IS NULL THEN
-    IF NOT EXISTS (SELECT 1 FROM ${S}.outbox o WHERE o.event_id = p_event) THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
-    SELECT o.attempts INTO n FROM ${S}.outbox o WHERE o.event_id = p_event;
+    SELECT x.attempts INTO n FROM ${S}.outbox x WHERE x.event_id = p_event;
   END IF;
   RETURN n;
 END

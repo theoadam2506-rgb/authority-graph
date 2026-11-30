@@ -149,6 +149,7 @@ jobs:
           tests/coordinator/install.test.ts
           tests/coordinator/policyDifferential.test.ts
           tests/coordinator/policy.test.ts
+          tests/coordinator/dispatchSafety.test.ts
           --reporter=default
           --reporter=json
           --outputFile.json=vitest-postgres.json
