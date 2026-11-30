@@ -12,7 +12,8 @@ import { Pool as PgPool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BEGIN_READ_COMMITTED } from "../../src/storage/postgresEventStore.js";
 import { TEST_POOL_MAX, trackPool } from "../storage/pgTestSchema.js";
-import { approvedRun, coordinatorHarness, databaseAvailable, type CoordinatorHarness } from "./harness.js";
+import { CoordinatorStore } from "../../src/coordinator/index.js";
+import { REQUESTER, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 
@@ -22,23 +23,27 @@ describe.skipIf(!available)("explicit READ COMMITTED", () => {
   afterAll(async () => { await h?.close(); });
 
   it("every transaction the coordinator opens is READ COMMITTED, whatever the session default, and concurrent decisions do not hit serialization failures", async () => {
-    const rr = trackPool(new PgPool({ connectionString: h.workerUrl, max: TEST_POOL_MAX, options: "-c default_transaction_isolation=repeatable\\ read" }));
+    const rrPool = (role: string): Pool => trackPool(new PgPool({ connectionString: h.urlFor(role), max: TEST_POOL_MAX, options: "-c default_transaction_isolation=repeatable\\ read" }));
+    const raw = { requester: rrPool(h.roles.requester), reviewer: rrPool(h.roles.reviewer), worker: rrPool(h.roles.worker), dispatcher: rrPool(h.roles.dispatcher), reader: rrPool(h.roles.reader) };
     try {
-      const probe = await rr.connect(); await probe.query("BEGIN"); expect((await probe.query("SHOW transaction_isolation")).rows[0].transaction_isolation).toBe("repeatable read"); await probe.query("ROLLBACK"); probe.release();
+      const probe = await raw.reviewer.connect(); await probe.query("BEGIN"); expect((await probe.query("SHOW transaction_isolation")).rows[0].transaction_isolation).toBe("repeatable read"); await probe.query("ROLLBACK"); probe.release();
       const begins: string[] = [];
-      const recording = new Proxy(rr, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/^\s*BEGIN/.test(text)) begins.push(text.trim()); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
-      const store = h.newStore(recording);
+      const recording = (pool: Pool): Pool => new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/^\s*BEGIN/.test(text)) begins.push(text.trim()); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
+      const store = new CoordinatorStore({ requester: recording(raw.requester), reviewer: recording(raw.reviewer), worker: recording(raw.worker), dispatcher: recording(raw.dispatcher), reader: raw.reader }, { schema: h.schema });
       const r = "iso-1";
-      await store.createRun(r);
-      await store.requestApproval({ runId: r, sensitivity: "ORDINARY", requiredApprovals: 2 });
+      await store.createRun({ runId: r, requestedBy: REQUESTER });
+      await store.requestApproval({ runId: r, actor: REQUESTER, sensitivity: "ORDINARY", requiredApprovals: 2 });
       const results = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => store.recordDecision({ runId: r, decisionId: `d${i}`, kind: "APPROVE", reviewerId: `rev${i}` })));
       expect(results.filter((x) => x.status === "rejected")).toEqual([]);
-      const c = await store.claimRun({ runId: r, workerId: "w", leaseMs: 60_000 });
-      await store.completeDecision({ runId: r, workerId: "w", fencingEpoch: c.fencingEpoch });
-      expect(begins.length).toBeGreaterThan(10);
+      const w = identity(r, "w");
+      const c = await store.claimRun({ ...w, leaseMs: 60_000 });
+      await store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch });
+      const ev = (await store.getOutbox(r))!.eventId;
+      await store.recordOutboxAttempt(ev);
+      await store.markOutboxDispatched(ev);
+      expect(begins.length).toBeGreaterThan(15);
       expect(new Set(begins)).toEqual(new Set([BEGIN_READ_COMMITTED]));
-    } finally { await rr.end(); }
-    void approvedRun;
+    } finally { for (const p of Object.values(raw)) await p.end(); }
   });
 });
 

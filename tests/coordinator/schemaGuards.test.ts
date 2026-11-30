@@ -1,36 +1,49 @@
 /**
- * The database refuses, on its own, what the store must never do — tested with RAW SQL as the real worker role (and the real reader role), so that the guarantees
- * do not depend on the TypeScript store being correct. Skipped without a database; mandatory in CI.
+ * SECOND LAYER. The functions are the only way in for the application roles (exploits.test.ts proves it); the row triggers and CHECK constraints below re-check the structure against a mistake
+ * on the OWNER side. They are exercised with raw SQL as the cluster superuser (triggers fire for a superuser unless session_replication_role = replica), so the guarantees do not depend on the
+ * functions being right. Skipped without a database; mandatory in CI.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { coordinatorHarness, databaseAvailable, type CoordinatorHarness } from "./harness.js";
+import { REQUESTER, approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, identity, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
 
-d("database-level guards (raw SQL as the worker role)", () => {
+d("structural guards (raw SQL as the administrator)", () => {
   let h: CoordinatorHarness;
   beforeAll(async () => { h = await coordinatorHarness("guards"); });
   afterAll(async () => { await h?.close(); });
   const S = (): string => h.schema;
-  const refused = async (sql: string, params: unknown[] = [], pool = (): typeof h.worker => h.worker): Promise<string> => {
-    try { await pool().query(sql, params); } catch (e) { return (e as Error).message; }
+  const refused = async (sql: string, params: unknown[] = []): Promise<string> => {
+    try { await h.owner.query(sql, params); } catch (e) { return (e as Error).message; }
     throw new Error(`expected the database to refuse: ${sql}`);
+  };
+  /** Runs several statements in one transaction, then COMMIT; returns the message of the first failure ("committed" if none). */
+  const tx = async (statements: [string, unknown[]?][]): Promise<string> => {
+    const c = await h.owner.connect();
+    try {
+      await c.query("BEGIN");
+      for (const [sql, params] of statements) await c.query(sql, params ?? []);
+      await c.query("COMMIT");
+      return "committed";
+    } catch (e) { await c.query("ROLLBACK").catch(() => undefined); return (e as Error).message; } finally { c.release(); }
   };
   let n = 0;
   const run = async (state?: "AWAITING" | "APPROVED"): Promise<string> => {
     const id = `g${++n}`;
-    await h.store.createRun(id);
-    if (state !== undefined) await h.store.requestApproval({ runId: id, sensitivity: "ORDINARY" });
-    if (state === "APPROVED") await h.store.recordDecision({ runId: id, decisionId: "x", kind: "APPROVE", reviewerId: "alice" });
+    if (state === undefined) await h.store.createRun({ runId: id, requestedBy: REQUESTER });
+    else if (state === "AWAITING") await awaitingRun(h, id);
+    else await approvedRun(h, id);
     return id;
   };
 
-  it("a run starts PENDING at version 0", async () => {
-    expect(await refused(`INSERT INTO ${S()}.runs (run_id, state) VALUES ('bad', 'APPROVED')`)).toMatch(/starts PENDING|violates check/);
+  it("a run starts PENDING at version 0, with a valid requester and id", async () => {
+    expect(await refused(`INSERT INTO ${S()}.runs (run_id, requested_by, state) VALUES ('bad1', 'requester1', 'APPROVED')`)).toMatch(/starts PENDING/);
+    expect(await refused(`INSERT INTO ${S()}.runs (run_id, requested_by, state) VALUES ('bad 2', 'requester1', 'PENDING')`)).toMatch(/violates check/);
+    expect(await refused(`INSERT INTO ${S()}.runs (run_id, requested_by, state) VALUES ('bad3', 'Requester', 'PENDING')`)).toMatch(/violates check/);
   });
 
-  it("an illegal transition is refused by the database (PENDING -> APPROVED, PENDING -> DECIDED, terminal -> anything)", async () => {
+  it("an illegal transition is refused (PENDING -> APPROVED, PENDING -> DECIDED, terminal -> anything)", async () => {
     const id = await run();
     expect(await refused(`UPDATE ${S()}.runs SET state = 'APPROVED', version = version + 1 WHERE run_id = $1`, [id])).toMatch(/illegal transition PENDING -> APPROVED/);
     const rejected = await run("AWAITING");
@@ -40,8 +53,8 @@ d("database-level guards (raw SQL as the worker role)", () => {
 
   it("the version must advance by exactly one (no lost update, no skipped version)", async () => {
     const id = await run();
-    expect(await refused(`UPDATE ${S()}.runs SET state = 'ABORTED' WHERE run_id = $1`, [id])).toMatch(/must advance by exactly one/);
-    expect(await refused(`UPDATE ${S()}.runs SET state = 'ABORTED', version = version + 2 WHERE run_id = $1`, [id])).toMatch(/must advance by exactly one/);
+    expect(await refused(`UPDATE ${S()}.runs SET state = 'ABORTED', aborted_by = 'x' WHERE run_id = $1`, [id])).toMatch(/must advance by exactly one/);
+    expect(await refused(`UPDATE ${S()}.runs SET state = 'ABORTED', aborted_by = 'x', version = version + 2 WHERE run_id = $1`, [id])).toMatch(/must advance by exactly one/);
   });
 
   it("the quorum is enforced: AWAITING -> APPROVED without enough distinct approvals, and a SENSITIVE run with a single approver, are refused", async () => {
@@ -55,57 +68,63 @@ d("database-level guards (raw SQL as the worker role)", () => {
     expect(await refused(`UPDATE ${S()}.runs SET state = 'REJECTED', outcome = 'REJECTED', version = version + 1 WHERE run_id = $1`, [id])).toMatch(/without a recorded, applied refusal/);
   });
 
-  it("the approval policy is immutable once requested", async () => {
+  it("the approval policy and the requester are immutable once set", async () => {
     const id = await run("AWAITING");
     expect(await refused(`UPDATE ${S()}.runs SET required_approvals = 2, version = version + 1 WHERE run_id = $1`, [id])).toMatch(/policy .* is immutable/);
+    expect(await refused(`UPDATE ${S()}.runs SET requested_by = 'someone', version = version + 1 WHERE run_id = $1`, [id])).toMatch(/immutable/);
   });
 
   it("DECIDED needs a LIVE claim of the stated fencing epoch: no claim, a wrong epoch, an expired lease and a released claim are all refused", async () => {
     const id = await run("APPROVED");
-    const attempt = async (epoch: number): Promise<string> => {
-      const c = await h.worker.connect();
-      try {
-        await c.query("BEGIN");
-        await c.query(`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ($2, $1, 'RUN_APPROVED_DECIDED', '{}')`, [id, `e-${id}-${epoch}-${Math.random()}`]);
-        await c.query(`UPDATE ${S()}.runs SET state = 'DECIDED', outcome = 'APPROVED', decided_fencing_epoch = ${epoch}, version = version + 1 WHERE run_id = $1`, [id]);
-        await c.query("COMMIT");
-        return "committed";
-      } catch (e) {
-        await c.query("ROLLBACK").catch(() => undefined);
-        return (e as Error).message;
-      } finally { c.release(); }
-    };
+    const attempt = async (epoch: number): Promise<string> => tx([
+      [`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ($2, $1, 'RUN_APPROVED_DECIDED', '{}')`, [id, `e-${id}-${epoch}-${Math.random()}`]],
+      [`UPDATE ${S()}.runs SET state = 'DECIDED', outcome = 'APPROVED', decided_fencing_epoch = ${epoch}, version = version + 1 WHERE run_id = $1`, [id]],
+    ]);
     expect(await attempt(1)).toMatch(/live claim of fencing epoch 1/); // no claim at all
-    const claim = await h.store.claimRun({ runId: id, workerId: "w1", leaseMs: 60_000 });
+    const w1 = identity(id, "w1");
+    const claim = await h.store.claimRun({ ...w1, leaseMs: 60_000 });
     expect(await attempt(claim.fencingEpoch + 1)).toMatch(/live claim of fencing epoch 2/); // wrong epoch
-    await h.owner.query(`UPDATE ${S()}.claims SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = $1`, [id]); // owner forces expiry
+    await h.forceExpire(id);
     expect(await attempt(1)).toMatch(/live claim of fencing epoch 1/); // expired
-    const again = await h.store.claimRun({ runId: id, workerId: "w2", leaseMs: 60_000 });
-    expect(again.fencingEpoch).toBe(2);
-    await h.store.releaseClaim({ runId: id, workerId: "w2", fencingEpoch: 2 });
+    const w2 = identity(id, "w2");
+    const again = await h.store.claimRun({ ...w2, leaseMs: 60_000 });
+    await h.store.releaseClaim({ ...w2, fencingEpoch: again.fencingEpoch });
     expect(await attempt(2)).toMatch(/live claim of fencing epoch 2/); // released
   });
 
-  it("a claim cannot be taken over while live, the epoch advances by exactly one, a released claim stays released, an expired claim cannot be renewed", async () => {
+  it("a claim cannot be taken over while live, the epoch advances by exactly one, a released claim stays released, an expired claim cannot be renewed, a renewal never shortens", async () => {
     const id = await run("APPROVED");
-    await h.store.claimRun({ runId: id, workerId: "w1", leaseMs: 60_000 });
+    await h.store.claimRun({ ...identity(id, "w1"), leaseMs: 60_000 });
     expect(await refused(`UPDATE ${S()}.claims SET worker_id = 'thief', fencing_epoch = 2 WHERE run_id = $1`, [id])).toMatch(/live claim cannot be taken over/);
-    expect(await refused(`UPDATE ${S()}.claims SET worker_id = 'thief' WHERE run_id = $1`, [id])).toMatch(/keeps its worker/);
-    await h.owner.query(`UPDATE ${S()}.claims SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = $1`, [id]);
+    expect(await refused(`UPDATE ${S()}.claims SET worker_id = 'thief' WHERE run_id = $1`, [id])).toMatch(/keeps its holder/);
+    expect(await refused(`UPDATE ${S()}.claims SET claim_token_hash = repeat('a', 64) WHERE run_id = $1`, [id])).toMatch(/keeps its holder/);
+    expect(await refused(`UPDATE ${S()}.claims SET lease_expires_at = clock_timestamp() + interval '1 second' WHERE run_id = $1`, [id])).toMatch(/never shortens/);
+    await h.forceExpire(id);
     expect(await refused(`UPDATE ${S()}.claims SET fencing_epoch = 5, worker_id = 'x' WHERE run_id = $1`, [id])).toMatch(/exactly one/);
     expect(await refused(`UPDATE ${S()}.claims SET lease_expires_at = clock_timestamp() + interval '1 hour' WHERE run_id = $1`, [id])).toMatch(/cannot be renewed/);
     await h.owner.query(`UPDATE ${S()}.claims SET released = true WHERE run_id = $1`, [id]);
     expect(await refused(`UPDATE ${S()}.claims SET released = false WHERE run_id = $1`, [id])).toMatch(/stays released/);
   });
 
-  it("decisions are append-only and a decision must name the run's real state", async () => {
+  it("decisions are append-only, must name the run's real state, cannot be applied to a terminal run, and take their time from the server", async () => {
     const id = await run("AWAITING");
     await h.store.recordDecision({ runId: id, decisionId: "ok", kind: "APPROVE", reviewerId: "alice" });
-    expect(await refused(`UPDATE ${S()}.decisions SET kind = 'REJECT' WHERE run_id = $1`, [id])).toMatch(/permission denied/);
-    expect(await refused(`DELETE FROM ${S()}.decisions WHERE run_id = $1`, [id])).toMatch(/permission denied/); // privilege: the worker never had it
-    expect(await refused(`UPDATE ${S()}.decisions SET kind = 'REJECT' WHERE run_id = $1`, [id], () => h.owner)).toMatch(/UPDATE .* forbidden/); // trigger: not even the owner
-    expect(await refused(`DELETE FROM ${S()}.decisions WHERE run_id = $1`, [id], () => h.owner)).toMatch(/DELETE .* forbidden/);
-    expect(await refused(`INSERT INTO ${S()}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after) VALUES ($1, 'lie', 'APPROVE', 'mallory', 'HOST_ASSERTED', true, 'APPLIED', 'PENDING', 'APPROVED')`, [id])).toMatch(/recorded against state PENDING/);
+    expect(await refused(`UPDATE ${S()}.decisions SET kind = 'REJECT' WHERE run_id = $1`, [id])).toMatch(/UPDATE .* forbidden/);
+    expect(await refused(`DELETE FROM ${S()}.decisions WHERE run_id = $1`, [id])).toMatch(/DELETE .* forbidden/);
+    const ins = (id2: string, decision: string, before: string, after: string, applied: boolean): Promise<string> => tx([[`INSERT INTO ${S()}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after) VALUES ($1, $2, 'APPROVE', 'mallory', 'HOST_ASSERTED', $5, $6, $3, $4)`, [id2, decision, before, after, applied, applied ? "APPLIED" : "NOT_APPLIED:X"]]]);
+    expect(await ins(id, "lie", "PENDING", "APPROVED", true)).toMatch(/recorded against state PENDING/);
+    expect(await ins(id, "lie2", "APPROVED", "REJECTED", false)).toMatch(/not applied cannot change the state/);
+    const done = await run("AWAITING");
+    await h.store.recordDecision({ runId: done, decisionId: "no", kind: "REJECT", reviewerId: "carol" });
+    expect(await ins(done, "after", "REJECTED", "REJECTED", true)).toMatch(/nothing can be applied to a REJECTED run/);
+    await h.owner.query(`INSERT INTO ${S()}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after, recorded_at) VALUES ($1, 'old', 'APPROVE', 'mallory', 'HOST_ASSERTED', false, 'NOT_APPLIED:X', 'APPROVED', 'APPROVED', '1970-01-01')`, [id]);
+    expect((await h.owner.query(`SELECT recorded_at > now() - interval '1 minute' AS fresh FROM ${S()}.decisions WHERE decision_id = 'old' AND run_id = $1`, [id])).rows[0].fresh).toBe(true); // the supplied timestamp was overwritten
+  });
+
+  it("an explicit seq is refused (GENERATED ALWAYS), so the order of decisions and of the outbox cannot be forged even by the owner side", async () => {
+    const id = await run("AWAITING");
+    expect(await refused(`INSERT INTO ${S()}.decisions (seq, run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after) VALUES (4611686018427387904, $1, 'x', 'APPROVE', 'mallory', 'HOST_ASSERTED', false, 'NOT_APPLIED:X', 'AWAITING_APPROVAL', 'AWAITING_APPROVAL')`, [id])).toMatch(/cannot insert a non-DEFAULT value into column "seq"/);
+    expect(await refused(`INSERT INTO ${S()}.outbox (seq, event_id, run_id, kind, payload) VALUES (-100, 'e', $1, 'RUN_REJECTED', '{}')`, [id])).toMatch(/cannot insert a non-DEFAULT value into column "seq"/);
   });
 
   it("identities are host assertions: the only assurance level the schema accepts says so", async () => {
@@ -113,60 +132,47 @@ d("database-level guards (raw SQL as the worker role)", () => {
     expect(await refused(`INSERT INTO ${S()}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after) VALUES ($1, 'au', 'APPROVE', 'alice', 'AUTHENTICATED', true, 'APPLIED', 'AWAITING_APPROVAL', 'AWAITING_APPROVAL')`, [id])).toMatch(/violates check constraint/);
   });
 
-  it("an outbox event is immutable and cannot be deleted; only its delivery status moves, forward", async () => {
+  it("an outbox event is immutable and cannot be deleted; only its delivery status moves, forward, one attempt at a time and only after an attempt", async () => {
     const id = await run("AWAITING");
     await h.store.recordDecision({ runId: id, decisionId: "r", kind: "REJECT", reviewerId: "carol", reason: "no" });
-    expect(await refused(`UPDATE ${S()}.outbox SET payload = '{}'::jsonb WHERE run_id = $1`, [id])).toMatch(/permission denied/); // column privilege
-    expect(await refused(`UPDATE ${S()}.outbox SET payload = '{}'::jsonb WHERE run_id = $1`, [id], () => h.owner)).toMatch(/immutable/); // trigger, even for the owner
-    expect(await refused(`DELETE FROM ${S()}.outbox WHERE run_id = $1`, [id])).toMatch(/permission denied/);
-    expect(await refused(`DELETE FROM ${S()}.outbox WHERE run_id = $1`, [id], () => h.owner)).toMatch(/DELETE .* forbidden/);
-    await h.worker.query(`UPDATE ${S()}.outbox SET status = 'DISPATCHED', dispatched_at = now() WHERE run_id = $1`, [id]);
+    expect(await refused(`UPDATE ${S()}.outbox SET payload = '{}'::jsonb WHERE run_id = $1`, [id])).toMatch(/immutable/);
+    expect(await refused(`UPDATE ${S()}.outbox SET event_id = 'other' WHERE run_id = $1`, [id])).toMatch(/immutable/);
+    expect(await refused(`DELETE FROM ${S()}.outbox WHERE run_id = $1`, [id])).toMatch(/DELETE .* forbidden/);
+    expect(await refused(`UPDATE ${S()}.outbox SET attempts = 999999 WHERE run_id = $1`, [id])).toMatch(/one at a time/);
+    expect(await refused(`UPDATE ${S()}.outbox SET status = 'DISPATCHED', dispatched_at = now() WHERE run_id = $1`, [id])).toMatch(/after at least one attempt/);
+    await h.owner.query(`UPDATE ${S()}.outbox SET attempts = 1 WHERE run_id = $1`, [id]);
+    await h.owner.query(`UPDATE ${S()}.outbox SET status = 'DISPATCHED', dispatched_at = now() WHERE run_id = $1`, [id]);
     expect(await refused(`UPDATE ${S()}.outbox SET status = 'PENDING', dispatched_at = NULL WHERE run_id = $1`, [id])).toMatch(/violates check|stays dispatched/);
   });
 
-  it("run and outbox are paired AT COMMIT: a decided/rejected run without its event, and an event for a run that is not decided, both fail the transaction", async () => {
+  it("run and outbox are paired AT COMMIT: a decided/rejected run without its event, an event for a run that is not decided, and a late refusal for a run that is not DECIDED all fail the transaction", async () => {
     const id = await run("AWAITING");
-    const c = await h.worker.connect();
-    try {
-      await c.query("BEGIN");
-      await c.query(`INSERT INTO ${S()}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after) VALUES ($1, 'r', 'REJECT', 'carol', 'HOST_ASSERTED', true, 'APPLIED', 'AWAITING_APPROVAL', 'REJECTED')`, [id]);
-      await c.query(`UPDATE ${S()}.runs SET state = 'REJECTED', outcome = 'REJECTED', version = version + 1 WHERE run_id = $1`, [id]);
-      await expect(c.query("COMMIT")).rejects.toThrow(/without its matching outbox event/);
-    } finally { await c.query("ROLLBACK").catch(() => undefined); c.release(); }
+    expect(await tx([
+      [`INSERT INTO ${S()}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, applied, disposition, state_before, state_after) VALUES ($1, 'r', 'REJECT', 'carol', 'HOST_ASSERTED', true, 'APPLIED', 'AWAITING_APPROVAL', 'REJECTED')`, [id]],
+      [`UPDATE ${S()}.runs SET state = 'REJECTED', outcome = 'REJECTED', version = version + 1 WHERE run_id = $1`, [id]],
+    ])).toMatch(/but its decision event is missing/);
     expect((await h.store.getRun(id))?.state).toBe("AWAITING_APPROVAL");
     const other = await run("AWAITING");
-    const c2 = await h.worker.connect();
-    try {
-      await c2.query("BEGIN");
-      await c2.query(`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ('orphan', $1, 'RUN_REJECTED', '{}')`, [other]);
-      await expect(c2.query("COMMIT")).rejects.toThrow(/outbox event for run/);
-    } finally { await c2.query("ROLLBACK").catch(() => undefined); c2.release(); }
-    expect(await h.store.getOutbox(other)).toBeUndefined();
+    expect(await tx([[`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ('orphan', $1, 'RUN_REJECTED', '{}')`, [other]]])).toMatch(/outbox event RUN_REJECTED for run/);
+    expect(await tx([[`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ('late-orphan', $1, 'RUN_LATE_REFUSAL', '{}')`, [other]]])).toMatch(/outbox event RUN_LATE_REFUSAL for run/);
+    expect(await h.store.listOutbox(other)).toHaveLength(0);
   });
 
-  it("TRUNCATE is refused on every table, even for the owner", async () => {
-    for (const t of ["runs", "decisions", "claims", "outbox"]) expect(await refused(`TRUNCATE ${S()}.${t} CASCADE`, [], () => h.owner)).toMatch(/TRUNCATE .* forbidden/);
+  it("a run has at most one decision event; late refusals are separate events", async () => {
+    const id = await run("AWAITING");
+    await h.store.recordDecision({ runId: id, decisionId: "r", kind: "REJECT", reviewerId: "carol" });
+    expect(await refused(`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ('second', $1, 'RUN_REJECTED', '{}')`, [id])).toMatch(/duplicate key/);
   });
 
-  it("privileges are real: the worker cannot DELETE, TRUNCATE, create objects, or touch the Authority journal; the reader cannot write at all", async () => {
-    await h.owner.query(`CREATE TABLE IF NOT EXISTS ${S()}.authority_events_stand_in (x int)`); // a table of the owner in the same schema: the worker was never granted it
-    expect(await refused(`SELECT * FROM ${S()}.authority_events_stand_in`)).toMatch(/permission denied/);
-    expect(await refused(`DELETE FROM ${S()}.runs`)).toMatch(/permission denied/);
-    expect(await refused(`TRUNCATE ${S()}.runs`)).toMatch(/permission denied/);
-    expect(await refused(`CREATE TABLE ${S()}.evil (x int)`)).toMatch(/permission denied/);
-    expect(await refused(`DROP TABLE ${S()}.runs`)).toMatch(/must be owner/);
-    expect(await refused(`ALTER TABLE ${S()}.runs DISABLE TRIGGER ALL`)).toMatch(/must be owner/);
-    expect(await refused(`UPDATE ${S()}.decisions SET reason = 'x'`)).toMatch(/permission denied/);
-    expect(await refused(`INSERT INTO ${S()}.runs (run_id, state) VALUES ('r-reader', 'PENDING')`, [], () => h.reader)).toMatch(/permission denied/);
-    expect(await refused(`UPDATE ${S()}.runs SET version = version + 1`, [], () => h.reader)).toMatch(/permission denied/);
-    expect((await h.reader.query(`SELECT count(*)::int AS n FROM ${S()}.runs`)).rows[0].n).toBeGreaterThan(0); // the reader can read
-    // the real Authority journal (public.authority_events if it exists in this database, or any other schema's) is outside the grants of both roles
-    const journal = await h.owner.query(`SELECT table_schema FROM information_schema.tables WHERE table_name = 'authority_events' LIMIT 1`);
-    if (journal.rows[0] !== undefined) expect(await refused(`SELECT 1 FROM ${journal.rows[0].table_schema}.authority_events`)).toMatch(/permission denied/);
+  it("TRUNCATE is refused on every table, even for the administrator; config and schema_info are frozen", async () => {
+    for (const t of ["runs", "decisions", "claims", "outbox"]) expect(await refused(`TRUNCATE ${S()}.${t} CASCADE`)).toMatch(/TRUNCATE .* forbidden/);
+    expect(await refused(`UPDATE ${S()}.config SET ordinary_min = 2`)).toMatch(/UPDATE .* forbidden/);
+    expect(await refused(`UPDATE ${S()}.schema_info SET version = 99`)).toMatch(/UPDATE .* forbidden/);
   });
 
-  it("the schema name is validated (nothing is ever interpolated unchecked)", async () => {
+  it("identifiers in the schema and role names are validated before they are ever interpolated", async () => {
     const { CoordinatorStore } = await import("../../src/coordinator/index.js");
-    expect(() => new CoordinatorStore(h.worker, { schema: "x; DROP SCHEMA public" })).toThrow(/invalid schema name/);
+    expect(() => new CoordinatorStore(h.pools, { schema: "x; DROP SCHEMA public" })).toThrow(/invalid schema name/);
+    expect(() => new CoordinatorStore(h.pools, { schema: "public" })).toThrow(/invalid schema name/);
   });
 });

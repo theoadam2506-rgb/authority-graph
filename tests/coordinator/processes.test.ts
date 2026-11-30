@@ -6,15 +6,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { approvedRun, coordinatorHarness, databaseAvailable, sleep, TEST_DATABASE_URL, type CoordinatorHarness } from "./harness.js";
+import { REQUESTER, approvedRun, awaitingRun, coordinatorHarness, databaseAvailable, identity, TEST_DATABASE_URL, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
 const WORKER = fileURLToPath(new URL("./support/coordinatorWorker.ts", import.meta.url));
 
 interface Child { child: ChildProcessWithoutNullStreams; lines: string[]; waitFor(prefix: string): Promise<string>; send(line: string): void; exited: Promise<void>; result(): Promise<{ ok: boolean; code?: string; value?: any }> }
-function start(h: CoordinatorHarness, mode: string, runId: string, workerId: string, arg?: string): Child {
-  const child = spawn(process.execPath, ["--import", "tsx", WORKER, mode, h.schema, runId, workerId, ...(arg === undefined ? [] : [arg])], { env: { ...process.env, TEST_DATABASE_URL, WORKER_URL: h.workerUrl }, stdio: ["pipe", "pipe", "pipe"] });
+function start(h: CoordinatorHarness, mode: string, runId: string, workerId: string, arg?: string, claimToken?: string): Child {
+  const child = spawn(process.execPath, ["--import", "tsx", WORKER, mode, h.schema, runId, workerId, arg ?? "", ...(claimToken === undefined ? [] : [claimToken])], { env: { ...process.env, TEST_DATABASE_URL, WORKER_URL: h.urlFor(h.roles.worker), REVIEWER_URL: h.urlFor(h.roles.reviewer) }, stdio: ["pipe", "pipe", "pipe"] });
   const lines: string[] = [];
   const waiters: { prefix: string; resolve: (l: string) => void }[] = [];
   let buffer = "";
@@ -62,15 +62,16 @@ d("coordinator across real OS processes", () => {
   it("a worker SIGKILLed while holding its lease: nobody else can take the run until the lease expires, then another process takes epoch 2 and completes exactly once", async () => {
     const r = `p${++n}`;
     await approvedRun(h, r);
-    const victim = start(h, "claim-complete", r, "victim", "1500");
+    const victim = start(h, "claim-complete", r, "victim", "60000");
     await victim.waitFor("CLAIMED 1");
     victim.child.kill("SIGKILL");
     await victim.exited;
-    await expect(h.store.claimRun({ runId: r, workerId: "heir", leaseMs: 60_000 })).rejects.toMatchObject({ code: "CLAIM_HELD" }); // the lease outlives the process
-    await sleep(1700);
-    const heir = await h.store.claimRun({ runId: r, workerId: "heir", leaseMs: 60_000 });
+    await expect(h.store.claimRun({ ...identity(r, "heir"), leaseMs: 60_000 })).rejects.toMatchObject({ code: "CLAIM_HELD" }); // the lease outlives the process
+    await h.forceExpire(r); // the lease runs out (forced: no sleeping)
+    const heirId = identity(r, "heir");
+    const heir = await h.store.claimRun({ ...heirId, leaseMs: 60_000 });
     expect(heir.fencingEpoch).toBe(2);
-    await h.store.completeDecision({ runId: r, workerId: "heir", fencingEpoch: 2, result: { by: "heir" } });
+    await h.store.completeDecision({ ...heirId, fencingEpoch: 2, result: { by: "heir" } });
     expect(await outboxCount(r)).toBe(1);
     expect((await h.store.getOutbox(r))?.payload).toMatchObject({ result: { by: "heir" } });
   }, 90_000);
@@ -78,13 +79,14 @@ d("coordinator across real OS processes", () => {
   it("a worker PAUSED past its lease (SIGSTOP) and resumed (SIGCONT) wakes up fenced out: its completion is refused (STALE_FENCING) and writes nothing; the new holder's decision stands", async () => {
     const r = `p${++n}`;
     await approvedRun(h, r);
-    const sleeper = start(h, "claim-complete", r, "sleeper", "800");
+    const sleeper = start(h, "claim-complete", r, "sleeper", "60000");
     await sleeper.waitFor("CLAIMED 1");
     sleeper.child.kill("SIGSTOP"); // frozen mid-flight, believing it still holds the lease
-    await sleep(1000);
-    const heir = await h.store.claimRun({ runId: r, workerId: "heir", leaseMs: 60_000 });
+    await h.forceExpire(r);
+    const heirId = identity(r, "heir");
+    const heir = await h.store.claimRun({ ...heirId, leaseMs: 60_000 });
     expect(heir.fencingEpoch).toBe(2);
-    await h.store.completeDecision({ runId: r, workerId: "heir", fencingEpoch: 2, result: { by: "heir" } });
+    await h.store.completeDecision({ ...heirId, fencingEpoch: 2, result: { by: "heir" } });
     sleeper.child.kill("SIGCONT");
     sleeper.send("complete");
     expect(await sleeper.result()).toMatchObject({ ok: false, code: "STALE_FENCING" });
@@ -94,26 +96,52 @@ d("coordinator across real OS processes", () => {
     expect((await h.store.getRun(r))?.decidedFencingEpoch).toBe(2);
   }, 90_000);
 
-  it("a process SIGKILLed in the middle of a transaction (row lock held, decision and state change written, not committed): the lock is released, NOTHING of it is visible, and another process's decision then goes through", async () => {
+  it("two processes that SHARE a worker id: only the one with the matching secret token holds the claim; the twin is refused even though it presents the right id", async () => {
     const r = `p${++n}`;
-    await h.store.createRun(r);
-    await h.store.requestApproval({ runId: r, sensitivity: "ORDINARY" });
+    await approvedRun(h, r);
+    const real = identity(r, "shared-id");
+    const c = await h.store.claimRun({ ...real, leaseMs: 60_000 });
+    const twin = start(h, "claim", r, "shared-id", "60000"); // its own random token
+    await twin.waitFor("READY");
+    twin.send("go");
+    expect(await twin.result()).toMatchObject({ ok: false, code: "CLAIM_HELD" });
+    await twin.exited;
+    expect((await h.store.completeDecision({ ...real, fencingEpoch: c.fencingEpoch, result: { by: "real" } })).state).toBe("DECIDED");
+  }, 90_000);
+
+  it("a process SIGKILLed in the middle of a transaction (row lock held, decision and state change written by the function, not committed): the lock is released, NOTHING of it is visible, and another process's decision then goes through", async () => {
+    const r = `p${++n}`;
+    await awaitingRun(h, r);
     const doomed = start(h, "midwrite", r, "doomed");
     await doomed.waitFor("MIDWRITE");
     const blocked = h.store.recordDecision({ runId: r, decisionId: "real", kind: "APPROVE", reviewerId: "alice" }); // queues behind the row lock
-    await sleep(500);
-    expect((await h.store.listDecisions(r))).toHaveLength(0); // the doomed write is not visible
+    const pending = await Promise.race([blocked.then(() => "done"), new Promise((resolve) => setTimeout(() => resolve("blocked"), 700))]);
+    expect(pending, "the second decision must wait for the first transaction").toBe("blocked");
+    expect(await h.store.listDecisions(r)).toHaveLength(0); // the doomed write is not visible
     doomed.child.kill("SIGKILL");
     await doomed.exited;
-    const res = await blocked;
-    expect(res).toMatchObject({ applied: true, run: { state: "APPROVED", version: 2 } });
+    expect(await blocked).toMatchObject({ applied: true, run: { state: "APPROVED", version: 2 } });
     expect((await h.store.listDecisions(r)).map((x) => x.reviewerId)).toEqual(["alice"]); // not "ghost"
   }, 90_000);
 
-  it("7 processes decide at once on a sensitive run (duplicate approvers and a refusal): every decision is recorded, no reviewer counts twice, the refusal wins, exactly one outbox event", async () => {
+  it("a stuck holder of the run's row lock cannot freeze everyone for ever: the caller's lock_timeout turns the wait into a typed, retryable LOCK_TIMEOUT", async () => {
     const r = `p${++n}`;
-    await h.store.createRun(r);
-    await h.store.requestApproval({ runId: r, sensitivity: "SENSITIVE" });
+    await awaitingRun(h, r);
+    const doomed = start(h, "midwrite", r, "stuck");
+    await doomed.waitFor("MIDWRITE");
+    const impatient = h.newStore(undefined, { timeouts: { lockTimeoutMs: 300 } });
+    const t0 = Date.now();
+    const err = await impatient.recordDecision({ runId: r, decisionId: "real", kind: "APPROVE", reviewerId: "alice" }).catch((e: unknown) => e);
+    expect((err as { code: string }).code).toBe("LOCK_TIMEOUT");
+    expect(Date.now() - t0, "the store's own 300 ms limit applied, not the role's 5 s default").toBeLessThan(3_000);
+    doomed.child.kill("SIGKILL");
+    await doomed.exited;
+    expect((await impatient.recordDecision({ runId: r, decisionId: "real", kind: "APPROVE", reviewerId: "alice" })).applied).toBe(true); // the retry succeeds
+  }, 90_000);
+
+  it("7 processes decide at once on a sensitive run (duplicate approvers and a refusal): every decision is recorded, no reviewer counts twice, the refusal wins, exactly one decision event", async () => {
+    const r = `p${++n}`;
+    await awaitingRun(h, r, "SENSITIVE");
     const plan = ["alice", "alice", "bob", "carol", "dave", "!eve", "bob"];
     const kids = plan.map((who, i) => start(h, "decide", r, `proc${i}`, who));
     await Promise.all(kids.map((k) => k.waitFor("READY")));
@@ -122,13 +150,14 @@ d("coordinator across real OS processes", () => {
     await Promise.all(kids.map((k) => k.exited));
     expect(results.every((x) => x.ok)).toBe(true);
     const log = await h.store.listDecisions(r);
-    expect(log).toHaveLength(7); // nothing lost, nothing silent
-    expect((await h.store.getRun(r))?.state).toBe("REJECTED"); // the refusal is never ignored, whatever the interleaving
+    expect(log).toHaveLength(7);
+    expect((await h.store.getRun(r))?.state).toBe("REJECTED");
     const refusalAt = log.findIndex((x) => x.kind === "REJECT");
     expect(log[refusalAt]?.applied).toBe(true);
-    expect(log.slice(refusalAt + 1).every((x) => !x.applied)).toBe(true); // what arrived after it is recorded, not applied
+    expect(log.slice(refusalAt + 1).every((x) => !x.applied)).toBe(true);
     const counted = log.filter((x) => x.kind === "APPROVE" && x.applied).map((x) => x.reviewerId);
-    expect(new Set(counted).size).toBe(counted.length); // nobody counted twice
+    expect(new Set(counted).size).toBe(counted.length);
     expect(await outboxCount(r)).toBe(1);
+    void REQUESTER;
   }, 90_000);
 });

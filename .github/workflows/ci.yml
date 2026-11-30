@@ -145,6 +145,9 @@ jobs:
           tests/coordinator/commitLoss.test.ts
           tests/coordinator/processes.test.ts
           tests/coordinator/isolation.test.ts
+          tests/coordinator/exploits.test.ts
+          tests/coordinator/install.test.ts
+          tests/coordinator/policyDifferential.test.ts
           --reporter=default
           --reporter=json
           --outputFile.json=vitest-postgres.json

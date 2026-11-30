@@ -1,33 +1,26 @@
 /**
- * Durable coordinator store (first production PR: storage and transitions only).
+ * Durable coordinator store (storage and transitions only).
  *
- * What this is NOT, so that nobody mistakes it: reviewer identities are HOST ASSERTIONS (a string the host passes in; nothing here authenticates a person: no OIDC, no
- * signature), snapshots are not sealed, nothing reconciles an external effect, and the outbox is only written, never delivered to Authority by this module. "Exactly-once"
- * is not claimed anywhere: every operation is retry-safe (idempotent or conditional), and an uncertain COMMIT is reported as such.
+ * What this is NOT, so that nobody mistakes it: reviewer identities are HOST ASSERTIONS (a string the host passes in; nothing here authenticates a person: no OIDC, no signature), the
+ * database roles separate DUTIES but do not identify people, snapshots are not sealed, nothing reconciles an external effect, and the outbox is only written, never delivered. An outbox
+ * event is NEVER a proof that Authority authorized anything (see docs/v1/COORDINATOR_STORAGE.md). "Exactly-once" is not claimed: every operation is retry-safe (idempotent or conditional),
+ * and an uncertain COMMIT is reported as such.
  *
- * Mechanics. Every operation is ONE READ COMMITTED transaction (the repository's explicit level) that first locks the run row (`SELECT … FOR UPDATE`; the claim is then read under that same lock), then applies a conditional transition: the state and version it read are the ones it writes from, a worker's fencing epoch is checked
- * against the claim row in the SAME transaction, and the database triggers (ddl.ts) re-check the same rules independently of this code.
+ * Mechanics. This class is a thin caller: every mutation is ONE call to a SECURITY DEFINER function of the schema (ddl.ts) inside ONE READ COMMITTED transaction, using the pool of the
+ * role family that may call it (requester, reviewer, worker, dispatcher). The functions lock the run row, validate and recompute everything; the store sends requests, never facts.
  */
-import type { Pool, PoolClient } from "pg";
+import { createHash, randomBytes } from "node:crypto";
+import { DatabaseError, type Pool, type PoolClient, type QueryResultRow } from "pg";
 import { beginReadCommitted, safeRollback, watchClient } from "../storage/postgresEventStore.js";
-import { DEFAULT_COORDINATOR_SCHEMA, assertIdentifier } from "./ddl.js";
-import { DEFAULT_APPROVAL_POLICY, evaluateDecision, type ApprovalPolicy, type Disposition, type DecisionKind, type RunState, type Sensitivity } from "./policy.js";
+import { ACTOR_PATTERN, DEFAULT_COORDINATOR_SCHEMA, LIMITS, NAME_PATTERN, assertIdentifier } from "./ddl.js";
+import type { DecisionKind, Disposition, RunState, Sensitivity } from "./policy.js";
 
 export type CoordinatorErrorCode =
-  | "INVALID_INPUT"
-  | "RUN_NOT_FOUND"
-  | "ILLEGAL_TRANSITION"
-  | "POLICY_MISMATCH"
-  | "VERSION_CONFLICT"
-  | "NOT_CLAIMABLE"
-  | "CLAIM_HELD"
-  | "STALE_FENCING"
-  | "CLAIM_EXPIRED"
-  | "DECISION_ID_REUSED"
-  | "PAYLOAD_MISMATCH"
-  | "STORAGE_REJECTED"
-  | "COMMIT_UNCERTAIN";
+  | "INVALID_INPUT" | "RUN_NOT_FOUND" | "RUN_EXISTS" | "NOT_REQUESTER" | "ILLEGAL_TRANSITION" | "POLICY_MISMATCH" | "VERSION_CONFLICT" | "NOT_CLAIMABLE" | "CLAIM_HELD"
+  | "STALE_FENCING" | "CLAIM_EXPIRED" | "DECISION_ID_REUSED" | "DECISION_LIMIT" | "PAYLOAD_MISMATCH" | "EVENT_NOT_FOUND" | "NO_ATTEMPT"
+  | "LOCK_TIMEOUT" | "STATEMENT_TIMEOUT" | "STORAGE_REJECTED" | "COMMIT_UNCERTAIN";
 
+/** Messages are deliberately generic: no identifier, holder or epoch of another party is ever put in an error message (it may be forwarded to a client). The raw database error stays in `cause`. */
 export class CoordinatorError extends Error {
   constructor(readonly code: CoordinatorErrorCode, message: string, options?: { cause?: unknown }) {
     super(`${code}: ${message}`, options);
@@ -37,6 +30,7 @@ export class CoordinatorError extends Error {
 
 export interface RunRecord {
   readonly runId: string;
+  readonly requestedBy: string;
   readonly state: RunState;
   readonly version: number;
   readonly requiredApprovals: 1 | 2 | undefined;
@@ -44,7 +38,6 @@ export interface RunRecord {
   readonly outcome: "APPROVED" | "REJECTED" | undefined;
   readonly decidedFencingEpoch: number | undefined;
 }
-
 export interface DecisionRecord {
   readonly seq: number;
   readonly runId: string;
@@ -58,7 +51,6 @@ export interface DecisionRecord {
   readonly stateBefore: RunState;
   readonly stateAfter: RunState;
 }
-
 export interface ClaimRecord {
   readonly runId: string;
   readonly workerId: string;
@@ -66,417 +58,274 @@ export interface ClaimRecord {
   readonly leaseExpiresAt: Date;
   readonly released: boolean;
 }
-
+export type OutboxKind = "RUN_APPROVED_DECIDED" | "RUN_REJECTED" | "RUN_LATE_REFUSAL";
 export interface OutboxRecord {
   readonly seq: number;
   readonly eventId: string;
   readonly runId: string;
-  readonly kind: "RUN_APPROVED_DECIDED" | "RUN_REJECTED";
+  readonly kind: OutboxKind;
   readonly payload: unknown;
   readonly status: "PENDING" | "DISPATCHED";
   readonly attempts: number;
 }
-
 export interface DecisionResult {
   readonly applied: boolean;
   readonly disposition: Disposition;
-  /** A refusal that could not change the run (too late, not requested…): recorded, never silent. */
+  /** A refusal that could not change the run: recorded, never silent. */
   readonly lateRefusal: boolean;
   /** `true` when this call found the decision already recorded under the same decisionId (a retry). */
   readonly replay: boolean;
-  readonly run: RunRecord;
+  readonly run: Pick<RunRecord, "state" | "version">;
   readonly outboxEventId: string | undefined;
 }
+export interface ClaimResult { readonly fencingEpoch: number; readonly leaseExpiresAt: Date; readonly replay: boolean }
+export interface CompleteResult { readonly state: RunState; readonly version: number; readonly outbox: { readonly eventId: string; readonly seq: number; readonly payload: unknown }; readonly replay: boolean }
 
-export interface ClaimResult {
-  readonly fencingEpoch: number;
-  readonly leaseExpiresAt: Date;
-  readonly replay: boolean;
-}
+/** The identity of one claim attempt of one worker process: a worker id plus a secret token that only that process knows (generate it with `newClaimToken()` and keep it for retries). */
+export interface ClaimIdentity { readonly runId: string; readonly workerId: string; readonly claimToken: string }
 
-export interface CompleteResult {
-  readonly run: RunRecord;
-  readonly outbox: OutboxRecord;
-  readonly replay: boolean;
+export function newClaimToken(): string {
+  return randomBytes(24).toString("base64url");
 }
-
-const MAX_ID = 200;
-const MAX_PAYLOAD_BYTES = 64 * 1024;
-const MAX_LEASE_MS = 24 * 60 * 60 * 1000;
-
-function requireId(value: unknown, what: string): string {
-  if (typeof value !== "string" || value.length < 1 || value.length > MAX_ID) throw new CoordinatorError("INVALID_INPUT", `${what} must be a string of 1 to ${MAX_ID} characters`);
-  return value;
-}
-function requireLease(ms: unknown): number {
-  if (typeof ms !== "number" || !Number.isInteger(ms) || ms < 1 || ms > MAX_LEASE_MS) throw new CoordinatorError("INVALID_INPUT", "leaseMs must be an integer between 1 and 86 400 000");
-  return ms;
-}
-function jsonText(value: unknown, what: string): string {
-  let text: string | undefined;
-  try {
-    text = JSON.stringify(value === undefined ? null : value);
-  } catch {
-    text = undefined;
-  }
-  if (text === undefined || Buffer.byteLength(text) > MAX_PAYLOAD_BYTES) throw new CoordinatorError("INVALID_INPUT", `${what} must be JSON-serializable and at most ${MAX_PAYLOAD_BYTES} bytes`);
-  return text;
+const TOKEN = /^[A-Za-z0-9_-]{32,128}$/;
+function hashToken(token: unknown): string {
+  if (typeof token !== "string" || !TOKEN.test(token)) throw new CoordinatorError("INVALID_INPUT", "claimToken must be 32-128 URL-safe characters (use newClaimToken())");
+  return createHash("sha256").update(token).digest("hex");
 }
 
-/** The deterministic outbox event id of a run's decision: a retry (or a second worker) computes the same one, and `UNIQUE (event_id)` makes the second insert impossible. */
-export function outboxEventId(runId: string, kind: "RUN_APPROVED_DECIDED" | "RUN_REJECTED"): string {
-  return `coordinator:v1:${runId}:${kind}`;
-}
-
-interface RunRow {
-  run_id: string;
-  state: RunState;
-  version: string;
-  required_approvals: number | null;
-  sensitivity: Sensitivity | null;
-  outcome: "APPROVED" | "REJECTED" | null;
-  decided_fencing_epoch: string | null;
-}
+interface RunRow { run_id: string; requested_by: string; state: RunState; version: string; required_approvals: number | null; sensitivity: Sensitivity | null; outcome: "APPROVED" | "REJECTED" | null; decided_fencing_epoch: string | null }
 function toRun(row: RunRow): RunRecord {
-  return {
-    runId: row.run_id,
-    state: row.state,
-    version: Number(row.version),
-    requiredApprovals: row.required_approvals === null ? undefined : (row.required_approvals as 1 | 2),
-    sensitivity: row.sensitivity ?? undefined,
-    outcome: row.outcome ?? undefined,
-    decidedFencingEpoch: row.decided_fencing_epoch === null ? undefined : Number(row.decided_fencing_epoch),
-  };
+  return { runId: row.run_id, requestedBy: row.requested_by, state: row.state, version: Number(row.version), requiredApprovals: row.required_approvals === null ? undefined : (row.required_approvals as 1 | 2), sensitivity: row.sensitivity ?? undefined, outcome: row.outcome ?? undefined, decidedFencingEpoch: row.decided_fencing_epoch === null ? undefined : Number(row.decided_fencing_epoch) };
 }
-interface DecisionRow {
-  seq: string; run_id: string; decision_id: string; kind: DecisionKind; reviewer_id: string; identity_assurance: "HOST_ASSERTED"; reason: string | null;
-  applied: boolean; disposition: Disposition; state_before: RunState; state_after: RunState;
-}
-function toDecision(row: DecisionRow): DecisionRecord {
-  return { seq: Number(row.seq), runId: row.run_id, decisionId: row.decision_id, kind: row.kind, reviewerId: row.reviewer_id, identityAssurance: row.identity_assurance, reason: row.reason ?? undefined, applied: row.applied, disposition: row.disposition, stateBefore: row.state_before, stateAfter: row.state_after };
-}
-interface ClaimRow { run_id: string; worker_id: string; fencing_epoch: string; lease_expires_at: Date; released: boolean; live: boolean }
-interface OutboxRow { seq: string; event_id: string; run_id: string; kind: OutboxRecord["kind"]; payload: unknown; status: OutboxRecord["status"]; attempts: number }
+interface DecisionRow { seq: string; run_id: string; decision_id: string; kind: DecisionKind; reviewer_id: string; identity_assurance: "HOST_ASSERTED"; reason: string | null; applied: boolean; disposition: Disposition; state_before: RunState; state_after: RunState }
+interface OutboxRow { seq: string; event_id: string; run_id: string; kind: OutboxKind; payload: unknown; status: "PENDING" | "DISPATCHED"; attempts: number }
 function toOutbox(row: OutboxRow): OutboxRecord {
   return { seq: Number(row.seq), eventId: row.event_id, runId: row.run_id, kind: row.kind, payload: row.payload, status: row.status, attempts: row.attempts };
 }
 
+/** One pool per role family: the store never uses a role for something its family may not do. */
+export interface CoordinatorPools {
+  readonly requester: Pool;
+  readonly reviewer: Pool;
+  readonly worker: Pool;
+  readonly dispatcher: Pool;
+  readonly reader: Pool;
+}
+export interface CoordinatorTimeouts {
+  /** Longest wait for a row lock before the call fails with LOCK_TIMEOUT (retryable). Default 5 s. */
+  readonly lockTimeoutMs?: number;
+  /** Longest any statement may run. Default 15 s. */
+  readonly statementTimeoutMs?: number;
+  /** A transaction left idle (a stalled caller) is terminated by the server after this long. Default 30 s. */
+  readonly idleInTransactionTimeoutMs?: number;
+}
 export interface CoordinatorStoreOptions {
   readonly schema?: string;
-  /** Minimum quorum per sensitivity (default: 1 for ORDINARY, 2 for SENSITIVE). A request may ask for more, never less. */
-  readonly approvalPolicy?: ApprovalPolicy;
+  readonly timeouts?: CoordinatorTimeouts;
 }
+
+type Family = keyof CoordinatorPools;
 
 export class CoordinatorStore {
   private readonly S: string;
-  private readonly policy: ApprovalPolicy;
+  private readonly settings: string;
 
-  constructor(private readonly pool: Pool, options: CoordinatorStoreOptions = {}) {
+  constructor(private readonly pools: CoordinatorPools, options: CoordinatorStoreOptions = {}) {
     this.S = assertIdentifier(options.schema ?? DEFAULT_COORDINATOR_SCHEMA, "schema name");
-    this.policy = options.approvalPolicy ?? DEFAULT_APPROVAL_POLICY;
+    const t = options.timeouts ?? {};
+    const ms = (v: number | undefined, d: number): number => { const n = v ?? d; if (!Number.isInteger(n) || n < 1 || n > 600_000) throw new Error("timeouts must be integers between 1 and 600000 ms"); return n; };
+    this.settings = `SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}`;
   }
 
-  // ---- reads (no lock, one statement each) ------------------------------------------------------------------------------------------------------------------------
+  // ---- reads (reader role; no lock, one statement each) --------------------------------------------------------------------------------------------------------
 
   async getRun(runId: string): Promise<RunRecord | undefined> {
-    const r = await this.pool.query<RunRow>(`SELECT * FROM ${this.S}.runs WHERE run_id = $1`, [requireId(runId, "runId")]);
+    const r = await this.pools.reader.query<RunRow>(`SELECT * FROM ${this.S}.runs WHERE run_id = $1`, [str(runId, "runId")]);
     return r.rows[0] === undefined ? undefined : toRun(r.rows[0]);
   }
   async listDecisions(runId: string): Promise<DecisionRecord[]> {
-    const r = await this.pool.query<DecisionRow>(`SELECT * FROM ${this.S}.decisions WHERE run_id = $1 ORDER BY seq`, [requireId(runId, "runId")]);
-    return r.rows.map(toDecision);
+    const r = await this.pools.reader.query<DecisionRow>(`SELECT * FROM ${this.S}.decisions WHERE run_id = $1 ORDER BY seq`, [str(runId, "runId")]);
+    return r.rows.map((x) => ({ seq: Number(x.seq), runId: x.run_id, decisionId: x.decision_id, kind: x.kind, reviewerId: x.reviewer_id, identityAssurance: x.identity_assurance, reason: x.reason ?? undefined, applied: x.applied, disposition: x.disposition, stateBefore: x.state_before, stateAfter: x.state_after }));
   }
   async getClaim(runId: string): Promise<ClaimRecord | undefined> {
-    const r = await this.pool.query<ClaimRow>(`SELECT * FROM ${this.S}.claims WHERE run_id = $1`, [requireId(runId, "runId")]);
+    const r = await this.pools.reader.query<{ run_id: string; worker_id: string; fencing_epoch: string; lease_expires_at: Date; released: boolean }>(`SELECT run_id, worker_id, fencing_epoch, lease_expires_at, released FROM ${this.S}.claims WHERE run_id = $1`, [str(runId, "runId")]);
     const row = r.rows[0];
     return row === undefined ? undefined : { runId: row.run_id, workerId: row.worker_id, fencingEpoch: Number(row.fencing_epoch), leaseExpiresAt: row.lease_expires_at, released: row.released };
   }
+  /** The decision event of a run (RUN_APPROVED_DECIDED or RUN_REJECTED). Late refusals are listed by `listOutbox`. */
   async getOutbox(runId: string): Promise<OutboxRecord | undefined> {
-    const r = await this.pool.query<OutboxRow>(`SELECT * FROM ${this.S}.outbox WHERE run_id = $1`, [requireId(runId, "runId")]);
+    const r = await this.pools.reader.query<OutboxRow>(`SELECT * FROM ${this.S}.outbox WHERE run_id = $1 AND kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED')`, [str(runId, "runId")]);
     return r.rows[0] === undefined ? undefined : toOutbox(r.rows[0]);
   }
+  async listOutbox(runId: string): Promise<OutboxRecord[]> {
+    const r = await this.pools.reader.query<OutboxRow>(`SELECT * FROM ${this.S}.outbox WHERE run_id = $1 ORDER BY seq`, [str(runId, "runId")]);
+    return r.rows.map(toOutbox);
+  }
   async listPendingOutbox(limit = 100): Promise<OutboxRecord[]> {
-    const r = await this.pool.query<OutboxRow>(`SELECT * FROM ${this.S}.outbox WHERE status = 'PENDING' ORDER BY seq LIMIT $1`, [Math.max(1, Math.min(limit, 1000))]);
+    const r = await this.pools.reader.query<OutboxRow>(`SELECT * FROM ${this.S}.outbox WHERE status = 'PENDING' ORDER BY seq LIMIT $1`, [Math.max(1, Math.min(limit, 1000))]);
     return r.rows.map(toOutbox);
   }
 
-  // ---- transitions ------------------------------------------------------------------------------------------------------------------------------------------------
+  // ---- requester family --------------------------------------------------------------------------------------------------------------------------------------
 
-  /** PENDING run. Idempotent: an existing run is returned unchanged, whatever its state. */
-  async createRun(runId: string): Promise<{ run: RunRecord; created: boolean }> {
-    requireId(runId, "runId");
-    return this.tx(async (c) => {
-      const inserted = await c.query<RunRow>(`INSERT INTO ${this.S}.runs (run_id, state) VALUES ($1, 'PENDING') ON CONFLICT (run_id) DO NOTHING RETURNING *`, [runId]);
-      if (inserted.rows[0] !== undefined) return { run: toRun(inserted.rows[0]), created: true };
-      return { run: await this.lockRun(c, runId), created: false };
-    });
+  /** PENDING run owned by `requestedBy`. Idempotent for the same requester; another requester gets RUN_EXISTS. */
+  async createRun(input: { runId: string; requestedBy: string }): Promise<{ run: { state: RunState; version: number }; created: boolean }> {
+    const row = await this.call<{ out_state: RunState; out_version: string; out_created: boolean }>("requester", `SELECT * FROM ${this.S}.create_run($1, $2)`, [str(input.runId, "runId"), str(input.requestedBy, "requestedBy")]);
+    return { run: { state: row.out_state, version: Number(row.out_version) }, created: row.out_created };
   }
 
-  /** PENDING -> AWAITING_APPROVAL, setting the (immutable) approval policy. A retry with the same policy returns the run unchanged. */
-  async requestApproval(input: { runId: string; sensitivity: Sensitivity; requiredApprovals?: 1 | 2; expectedVersion?: number }): Promise<{ run: RunRecord; replay: boolean }> {
-    const runId = requireId(input.runId, "runId");
-    if (input.sensitivity !== "ORDINARY" && input.sensitivity !== "SENSITIVE") throw new CoordinatorError("INVALID_INPUT", "sensitivity must be ORDINARY or SENSITIVE");
-    const minimum = this.policy[input.sensitivity];
-    const required = input.requiredApprovals ?? minimum;
-    if (required !== 1 && required !== 2) throw new CoordinatorError("INVALID_INPUT", "requiredApprovals must be 1 or 2");
-    if (required < minimum) throw new CoordinatorError("POLICY_MISMATCH", `a ${input.sensitivity} operation needs at least ${minimum} distinct approver(s); ${required} requested`);
-    return this.tx(async (c) => {
-      const run = await this.lockRun(c, runId);
-      if (run.state !== "PENDING") {
-        if (run.state !== "ABORTED" && run.sensitivity === input.sensitivity && run.requiredApprovals === required) return { run, replay: true };
-        throw new CoordinatorError("ILLEGAL_TRANSITION", `run ${runId} is ${run.state}${run.sensitivity !== undefined ? ` with policy ${run.sensitivity}/${String(run.requiredApprovals)}` : ""}, approval cannot be requested again with a different policy`);
-      }
-      this.checkVersion(run, input.expectedVersion);
-      const updated = await c.query<RunRow>(
-        `UPDATE ${this.S}.runs SET state = 'AWAITING_APPROVAL', version = version + 1, required_approvals = $2, sensitivity = $3 WHERE run_id = $1 AND version = $4 RETURNING *`,
-        [runId, required, input.sensitivity, run.version],
-      );
-      return { run: toRun(this.one(updated.rows, "requestApproval")), replay: false };
-    });
+  /** PENDING -> AWAITING_APPROVAL, setting the (immutable) approval policy. Only the run's requester. A retry with the same policy returns the run unchanged. */
+  async requestApproval(input: { runId: string; actor: string; sensitivity: Sensitivity; requiredApprovals?: 1 | 2; expectedVersion?: number }): Promise<{ run: { state: RunState; version: number; requiredApprovals: 1 | 2; sensitivity: Sensitivity }; replay: boolean }> {
+    const row = await this.call<{ out_state: RunState; out_version: string; out_required: number; out_sensitivity: Sensitivity; out_replay: boolean }>("requester",
+      `SELECT * FROM ${this.S}.request_approval($1, $2, $3, $4, $5)`, [str(input.runId, "runId"), str(input.actor, "actor"), input.sensitivity, input.requiredApprovals ?? null, version(input.expectedVersion)]);
+    return { run: { state: row.out_state, version: Number(row.out_version), requiredApprovals: row.out_required as 1 | 2, sensitivity: row.out_sensitivity }, replay: row.out_replay };
   }
+
+  /** Non-terminal -> ABORTED, with who and why. Idempotent on an already ABORTED run. */
+  async abortRun(input: { runId: string; actor: string; reason?: string; expectedVersion?: number }): Promise<{ run: { state: RunState; version: number }; replay: boolean }> {
+    const row = await this.call<{ out_state: RunState; out_version: string; out_replay: boolean }>("requester", `SELECT * FROM ${this.S}.abort_run($1, $2, $3, $4)`,
+      [str(input.runId, "runId"), str(input.actor, "actor"), input.reason ?? null, version(input.expectedVersion)]);
+    return { run: { state: row.out_state, version: Number(row.out_version) }, replay: row.out_replay };
+  }
+
+  // ---- reviewer family ----------------------------------------------------------------------------------------------------------------------------------------
 
   /**
-   * Records ONE decision of ONE reviewer (approve, reject or revoke an own approval) and applies it when the policy allows. Always recorded; the result says whether it was
-   * applied and why not. `decisionId` is the idempotency key: a retry (after a lost COMMIT acknowledgement) returns the stored outcome with `replay: true`.
+   * Records ONE decision of ONE reviewer (approve, reject or revoke an own approval) and applies it when the policy allows (the database decides). Always recorded; the result says
+   * whether it was applied and why not. `decisionId` is the idempotency key: a retry (after a lost COMMIT acknowledgement) returns the stored outcome with `replay: true`.
+   * `reviewerId` is a HOST ASSERTION: nothing here authenticates it.
    */
   async recordDecision(input: { runId: string; decisionId: string; kind: DecisionKind; reviewerId: string; reason?: string; expectedVersion?: number }): Promise<DecisionResult> {
-    const runId = requireId(input.runId, "runId");
-    const decisionId = requireId(input.decisionId, "decisionId");
-    const reviewerId = requireId(input.reviewerId, "reviewerId");
-    if (input.kind !== "APPROVE" && input.kind !== "REJECT" && input.kind !== "REVOKE") throw new CoordinatorError("INVALID_INPUT", "kind must be APPROVE, REJECT or REVOKE");
-    if (input.reason !== undefined && (typeof input.reason !== "string" || input.reason.length > 2000)) throw new CoordinatorError("INVALID_INPUT", "reason must be a string of at most 2000 characters");
-    const reason = input.reason ?? null;
-    return this.tx(async (c) => {
-      const run = await this.lockRun(c, runId);
-      const prior = await c.query<DecisionRow>(`SELECT * FROM ${this.S}.decisions WHERE run_id = $1 AND decision_id = $2`, [runId, decisionId]);
-      if (prior.rows[0] !== undefined) {
-        const p = prior.rows[0];
-        if (p.kind !== input.kind || p.reviewer_id !== reviewerId || p.reason !== reason) throw new CoordinatorError("DECISION_ID_REUSED", `decisionId ${decisionId} was recorded for a different decision`);
-        const outbox = await this.outboxOf(c, runId);
-        return { applied: p.applied, disposition: p.disposition, lateRefusal: p.kind === "REJECT" && !p.applied, replay: true, run, outboxEventId: p.kind === "REJECT" && p.applied ? outbox?.eventId : undefined };
-      }
-      this.checkVersion(run, input.expectedVersion);
-      const approvers = await this.activeApprovers(c, runId);
-      const outcome = evaluateDecision({ state: run.state, kind: input.kind, requiredApprovals: run.requiredApprovals, activeApprovals: approvers.length, reviewerHasActiveApproval: approvers.includes(reviewerId) });
-      await c.query(
-        `INSERT INTO ${this.S}.decisions (run_id, decision_id, kind, reviewer_id, identity_assurance, reason, applied, disposition, state_before, state_after)
-         VALUES ($1, $2, $3, $4, 'HOST_ASSERTED', $5, $6, $7, $8, $9)`,
-        [runId, decisionId, input.kind, reviewerId, reason, outcome.applied, outcome.disposition, run.state, outcome.nextState],
-      );
-      let eventId: string | undefined;
-      let updatedRun = run;
-      if (outcome.applied) {
-        if (outcome.nextState === "REJECTED") {
-          // The refusal and its outbox event are ONE transition: same transaction, deterministic event id, and the pairing is re-checked by the database at COMMIT.
-          eventId = outboxEventId(runId, "RUN_REJECTED");
-          const payload = { runId, outcome: "REJECTED", decisionId, rejectedBy: reviewerId, reason: input.reason ?? null, requiredApprovals: run.requiredApprovals, activeApprovers: approvers };
-          await c.query(`INSERT INTO ${this.S}.outbox (event_id, run_id, kind, payload) VALUES ($1, $2, 'RUN_REJECTED', $3::jsonb)`, [eventId, runId, jsonText(payload, "payload")]);
-          const u = await c.query<RunRow>(`UPDATE ${this.S}.runs SET state = 'REJECTED', outcome = 'REJECTED', version = version + 1 WHERE run_id = $1 AND version = $2 RETURNING *`, [runId, run.version]);
-          updatedRun = toRun(this.one(u.rows, "reject"));
-        } else {
-          const u = await c.query<RunRow>(`UPDATE ${this.S}.runs SET state = $3, version = version + 1 WHERE run_id = $1 AND version = $2 RETURNING *`, [runId, run.version, outcome.nextState]);
-          updatedRun = toRun(this.one(u.rows, "decision"));
-        }
-      }
-      return { applied: outcome.applied, disposition: outcome.disposition, lateRefusal: outcome.lateRefusal, replay: false, run: updatedRun, outboxEventId: eventId };
-    });
+    const row = await this.call<{ out_applied: boolean; out_disposition: Disposition; out_late_refusal: boolean; out_replay: boolean; out_state: RunState; out_version: string; out_event_id: string | null }>("reviewer",
+      `SELECT * FROM ${this.S}.record_decision($1, $2, $3, $4, $5, $6)`, [str(input.runId, "runId"), str(input.decisionId, "decisionId"), input.kind, str(input.reviewerId, "reviewerId"), input.reason ?? null, version(input.expectedVersion)]);
+    return { applied: row.out_applied, disposition: row.out_disposition, lateRefusal: row.out_late_refusal, replay: row.out_replay, run: { state: row.out_state, version: Number(row.out_version) }, outboxEventId: row.out_event_id ?? undefined };
   }
 
-  /** Non-terminal -> ABORTED (no decision event). Idempotent on an already ABORTED run. */
-  async abortRun(input: { runId: string; expectedVersion?: number }): Promise<{ run: RunRecord; replay: boolean }> {
-    const runId = requireId(input.runId, "runId");
-    return this.tx(async (c) => {
-      const run = await this.lockRun(c, runId);
-      if (run.state === "ABORTED") return { run, replay: true };
-      if (run.state === "REJECTED" || run.state === "DECIDED") throw new CoordinatorError("ILLEGAL_TRANSITION", `run ${runId} is ${run.state}: terminal`);
-      this.checkVersion(run, input.expectedVersion);
-      const u = await c.query<RunRow>(`UPDATE ${this.S}.runs SET state = 'ABORTED', version = version + 1 WHERE run_id = $1 AND version = $2 RETURNING *`, [runId, run.version]);
-      return { run: toRun(this.one(u.rows, "abort")), replay: false };
-    });
-  }
-
-  // ---- claims and fencing ----------------------------------------------------------------------------------------------------------------------------------------
+  // ---- worker family --------------------------------------------------------------------------------------------------------------------------------------------
 
   /**
-   * A worker takes the lease on an APPROVED run. The first claim has epoch 1; a claim taken over after expiry or release has the previous epoch + 1. A live lease held by
-   * ANOTHER worker is refused (CLAIM_HELD); asking again as the holder returns the same claim (`replay`), so a lost COMMIT acknowledgement converges. `workerId` must therefore be
-   * unique per worker PROCESS: two processes sharing an id would share a lease.
+   * A worker takes the lease on an APPROVED run: epoch 1, or the previous epoch + 1 after expiry or release. A live lease of another holder is refused (CLAIM_HELD). The holder is
+   * the pair (workerId, secret claimToken): asking again with the SAME pair returns the same claim (a lost acknowledgement converges), while a second process that merely shares the
+   * workerId, without the token, is refused.
    */
-  async claimRun(input: { runId: string; workerId: string; leaseMs: number }): Promise<ClaimResult> {
-    const runId = requireId(input.runId, "runId");
-    const workerId = requireId(input.workerId, "workerId");
-    const leaseMs = requireLease(input.leaseMs);
-    return this.tx(async (c) => {
-      const run = await this.lockRun(c, runId);
-      if (run.state !== "APPROVED") throw new CoordinatorError("NOT_CLAIMABLE", `run ${runId} is ${run.state}, only an APPROVED run can be claimed`);
-      const existing = await this.lockClaim(c, runId);
-      if (existing === undefined) {
-        const r = await c.query<ClaimRow>(`INSERT INTO ${this.S}.claims (run_id, worker_id, fencing_epoch, lease_expires_at) VALUES ($1, $2, 1, clock_timestamp() + make_interval(secs => $3 / 1000.0)) RETURNING *, true AS live`, [runId, workerId, leaseMs]);
-        return { fencingEpoch: 1, leaseExpiresAt: this.one(r.rows, "claim").lease_expires_at, replay: false };
-      }
-      if (existing.live) {
-        if (existing.worker_id === workerId) return { fencingEpoch: Number(existing.fencing_epoch), leaseExpiresAt: existing.lease_expires_at, replay: true };
-        throw new CoordinatorError("CLAIM_HELD", `run ${runId} is claimed by ${existing.worker_id} until ${existing.lease_expires_at.toISOString()}`);
-      }
-      const r = await c.query<ClaimRow>(
-        `UPDATE ${this.S}.claims SET worker_id = $2, fencing_epoch = fencing_epoch + 1, released = false, lease_expires_at = clock_timestamp() + make_interval(secs => $3 / 1000.0) WHERE run_id = $1 AND fencing_epoch = $4 RETURNING *, true AS live`,
-        [runId, workerId, leaseMs, existing.fencing_epoch],
-      );
-      const row = this.one(r.rows, "takeover");
-      return { fencingEpoch: Number(row.fencing_epoch), leaseExpiresAt: row.lease_expires_at, replay: false };
-    });
+  async claimRun(input: ClaimIdentity & { leaseMs: number }): Promise<ClaimResult> {
+    const row = await this.call<{ out_epoch: string; out_lease: Date; out_replay: boolean }>("worker", `SELECT * FROM ${this.S}.claim_run($1, $2, $3, $4)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), hashToken(input.claimToken), lease(input.leaseMs)]);
+    return { fencingEpoch: Number(row.out_epoch), leaseExpiresAt: row.out_lease, replay: row.out_replay };
   }
 
-  /** Extends the lease of the CURRENT epoch. A stale epoch is STALE_FENCING; a lease that already expired (or was released) cannot be renewed (CLAIM_EXPIRED): someone may be taking it over. */
-  async renewClaim(input: { runId: string; workerId: string; fencingEpoch: number; leaseMs: number }): Promise<{ leaseExpiresAt: Date }> {
-    const runId = requireId(input.runId, "runId");
-    const leaseMs = requireLease(input.leaseMs);
-    return this.tx(async (c) => {
-      await this.lockRun(c, runId);
-      const claim = await this.checkClaim(c, runId, input.workerId, input.fencingEpoch);
-      const r = await c.query<ClaimRow>(`UPDATE ${this.S}.claims SET lease_expires_at = clock_timestamp() + make_interval(secs => $2 / 1000.0) WHERE run_id = $1 AND fencing_epoch = $3 RETURNING *, true AS live`, [runId, leaseMs, claim.fencing_epoch]);
-      return { leaseExpiresAt: this.one(r.rows, "renew").lease_expires_at };
-    });
+  /** Extends the lease of the CURRENT epoch (never shortens it), only while the run is still APPROVED. A stale epoch is STALE_FENCING; an expired or released lease is CLAIM_EXPIRED. */
+  async renewClaim(input: ClaimIdentity & { fencingEpoch: number; leaseMs: number }): Promise<{ leaseExpiresAt: Date }> {
+    const row = await this.call<{ out_lease: Date }>("worker", `SELECT * FROM ${this.S}.renew_claim($1, $2, $3, $4, $5)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), hashToken(input.claimToken), lease(input.leaseMs)]);
+    return { leaseExpiresAt: row.out_lease };
   }
 
-  /** Gives the lease up. Idempotent for the holder of that epoch. */
-  async releaseClaim(input: { runId: string; workerId: string; fencingEpoch: number }): Promise<{ replay: boolean }> {
-    const runId = requireId(input.runId, "runId");
-    return this.tx(async (c) => {
-      await this.lockRun(c, runId);
-      const claim = await this.lockClaim(c, runId);
-      if (claim === undefined || Number(claim.fencing_epoch) !== input.fencingEpoch || claim.worker_id !== input.workerId) throw new CoordinatorError("STALE_FENCING", `epoch ${String(input.fencingEpoch)} is not the current claim of run ${runId}`);
-      if (claim.released) return { replay: true };
-      await c.query(`UPDATE ${this.S}.claims SET released = true WHERE run_id = $1 AND fencing_epoch = $2`, [runId, claim.fencing_epoch]);
-      return { replay: false };
-    });
+  /** Gives the lease up. Idempotent for the holder of that epoch; once someone else holds a newer epoch the answer is STALE_FENCING (you hold nothing). */
+  async releaseClaim(input: ClaimIdentity & { fencingEpoch: number }): Promise<{ replay: boolean }> {
+    const row = await this.call<{ out_replay: boolean }>("worker", `SELECT * FROM ${this.S}.release_claim($1, $2, $3, $4)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), hashToken(input.claimToken)]);
+    return { replay: row.out_replay };
   }
 
   /**
-   * APPROVED -> DECIDED with its outbox event, under a LIVE claim of the given fencing epoch, in one transaction. The event id is deterministic and the payload is derived from
-   * the run and `result` only (not from the worker), so a retry — by the same worker after a lost acknowledgement — finds the same row; a retry with a different `result` is
-   * PAYLOAD_MISMATCH and changes nothing. A stale worker (lower epoch, expired or released lease) is refused before anything is written.
+   * APPROVED -> DECIDED with its outbox event, under a LIVE claim of the given epoch, worker and token, in one transaction. The payload is BUILT BY THE DATABASE from the run's own
+   * records plus `result` (opaque host JSON, never an authorization). A retry by the same holder with the same result finds the same row; another result is PAYLOAD_MISMATCH.
    */
-  async completeDecision(input: { runId: string; workerId: string; fencingEpoch: number; result?: unknown }): Promise<CompleteResult> {
-    const runId = requireId(input.runId, "runId");
-    const resultText = jsonText(input.result, "result");
-    return this.tx(async (c) => {
-      const run = await this.lockRun(c, runId);
-      if (run.state === "DECIDED" && run.decidedFencingEpoch === input.fencingEpoch) {
-        const stored = await this.outboxOf(c, runId);
-        const approvers = await this.activeApprovers(c, runId);
-        const expected = this.approvedPayload(runId, run, approvers, resultText);
-        const same = await c.query<{ same: boolean }>(`SELECT payload = $2::jsonb AS same FROM ${this.S}.outbox WHERE run_id = $1`, [runId, JSON.stringify(expected)]);
-        if (stored === undefined || same.rows[0]?.same !== true) throw new CoordinatorError("PAYLOAD_MISMATCH", `run ${runId} was already decided with a different result`);
-        return { run, outbox: stored, replay: true };
-      }
-      await this.checkClaim(c, runId, input.workerId, input.fencingEpoch);
-      if (run.state !== "APPROVED") throw new CoordinatorError("ILLEGAL_TRANSITION", `run ${runId} is ${run.state}, only an APPROVED run can be decided`);
-      const approvers = await this.activeApprovers(c, runId);
-      const eventId = outboxEventId(runId, "RUN_APPROVED_DECIDED");
-      const payload = this.approvedPayload(runId, run, approvers, resultText);
-      const o = await c.query<OutboxRow>(`INSERT INTO ${this.S}.outbox (event_id, run_id, kind, payload) VALUES ($1, $2, 'RUN_APPROVED_DECIDED', $3::jsonb) RETURNING *`, [eventId, runId, JSON.stringify(payload)]);
-      const u = await c.query<RunRow>(
-        `UPDATE ${this.S}.runs SET state = 'DECIDED', outcome = 'APPROVED', decided_fencing_epoch = $3, version = version + 1 WHERE run_id = $1 AND version = $2 RETURNING *`,
-        [runId, run.version, input.fencingEpoch],
-      );
-      return { run: toRun(this.one(u.rows, "complete")), outbox: toOutbox(this.one(o.rows, "outbox")), replay: false };
-    });
+  async completeDecision(input: ClaimIdentity & { fencingEpoch: number; result?: unknown }): Promise<CompleteResult> {
+    const json = JSON.stringify(input.result === undefined ? null : input.result);
+    if (json === undefined || Buffer.byteLength(json) > LIMITS.maxPayloadBytes) throw new CoordinatorError("INVALID_INPUT", `result must be JSON-serializable and at most ${LIMITS.maxPayloadBytes} bytes`);
+    const row = await this.call<{ out_state: RunState; out_version: string; out_event_id: string; out_seq: string; out_payload: unknown; out_replay: boolean }>("worker",
+      `SELECT * FROM ${this.S}.complete_decision($1, $2, $3, $4, $5::jsonb)`, [str(input.runId, "runId"), str(input.workerId, "workerId"), epoch(input.fencingEpoch), hashToken(input.claimToken), json]);
+    return { state: row.out_state, version: Number(row.out_version), outbox: { eventId: row.out_event_id, seq: Number(row.out_seq), payload: row.out_payload }, replay: row.out_replay };
   }
 
-  // ---- outbox delivery bookkeeping -------------------------------------------------------------------------------------------------------------------------------
+  // ---- dispatcher family ----------------------------------------------------------------------------------------------------------------------------------------
 
-  /** Counts a delivery attempt (before sending). */
-  async recordOutboxAttempt(eventId: string): Promise<void> {
-    await this.pool.query(`UPDATE ${this.S}.outbox SET attempts = attempts + 1 WHERE event_id = $1 AND status = 'PENDING'`, [requireId(eventId, "eventId")]);
+  /** Counts a delivery attempt (before sending); a counter, at-least-once by nature. Returns the new count. */
+  async recordOutboxAttempt(eventId: string): Promise<number> {
+    const row = await this.call<{ outbox_record_attempt: number }>("dispatcher", `SELECT ${this.S}.outbox_record_attempt($1) AS outbox_record_attempt`, [str(eventId, "eventId")]);
+    return row.outbox_record_attempt;
   }
-  /** Marks an event delivered. Idempotent. Delivery itself is out of scope here (and never exactly-once). */
-  async markOutboxDispatched(eventId: string): Promise<void> {
-    await this.pool.query(`UPDATE ${this.S}.outbox SET status = 'DISPATCHED', dispatched_at = clock_timestamp() WHERE event_id = $1 AND status = 'PENDING'`, [requireId(eventId, "eventId")]);
+  /** Marks an event delivered (needs at least one recorded attempt). Idempotent; an unknown event is EVENT_NOT_FOUND. Delivery itself is out of scope here (and never exactly-once). */
+  async markOutboxDispatched(eventId: string): Promise<{ replay: boolean }> {
+    const row = await this.call<{ outbox_mark_dispatched: boolean }>("dispatcher", `SELECT ${this.S}.outbox_mark_dispatched($1) AS outbox_mark_dispatched`, [str(eventId, "eventId")]);
+    return { replay: row.outbox_mark_dispatched };
   }
 
   // ---- internals -------------------------------------------------------------------------------------------------------------------------------------------------
 
-  private approvedPayload(runId: string, run: RunRecord, approvers: readonly string[], resultText: string): Record<string, unknown> {
-    return { runId, outcome: "APPROVED", requiredApprovals: run.requiredApprovals, approvers: [...approvers], result: JSON.parse(resultText) as unknown };
+  private async call<T extends QueryResultRow>(family: Family, sql: string, params: unknown[]): Promise<T> {
+    return this.tx(family, async (c) => {
+      const r = await c.query<T>(sql, params);
+      const row = r.rows[0];
+      if (row === undefined) throw new CoordinatorError("STORAGE_REJECTED", "the function returned nothing");
+      return row;
+    });
   }
 
-  private checkVersion(run: RunRecord, expected: number | undefined): void {
-    if (expected !== undefined && expected !== run.version) throw new CoordinatorError("VERSION_CONFLICT", `run ${run.runId} is at version ${run.version}, the caller read version ${expected}`);
-  }
-
-  private one<T>(rows: readonly T[], what: string): T {
-    const row = rows[0];
-    if (row === undefined) throw new CoordinatorError("VERSION_CONFLICT", `the conditional update of ${what} matched no row`);
-    return row;
-  }
-
-  private async lockRun(c: PoolClient, runId: string): Promise<RunRecord> {
-    const r = await c.query<RunRow>(`SELECT * FROM ${this.S}.runs WHERE run_id = $1 FOR UPDATE`, [runId]);
-    if (r.rows[0] === undefined) throw new CoordinatorError("RUN_NOT_FOUND", `no run ${runId}`);
-    return toRun(r.rows[0]);
-  }
-
-  /** No FOR UPDATE here on purpose: every operation that reads a claim has ALREADY locked the run row (`lockRun`, always first), and a claim is only ever written by an operation holding that lock — so the run lock serializes the claim too (one lock order, no deadlock). The database triggers re-check the claim rules regardless. */
-  private async lockClaim(c: PoolClient, runId: string): Promise<ClaimRow | undefined> {
-    const r = await c.query<ClaimRow>(`SELECT *, (NOT released AND lease_expires_at > clock_timestamp()) AS live FROM ${this.S}.claims WHERE run_id = $1`, [runId]);
-    return r.rows[0];
-  }
-
-  /** The fencing check: the caller must hold the CURRENT epoch, as that worker, with a live lease — read under the claim's row lock, in the same transaction as the write that follows. */
-  private async checkClaim(c: PoolClient, runId: string, workerId: string, epoch: number): Promise<ClaimRow> {
-    const claim = await this.lockClaim(c, runId);
-    if (claim === undefined || Number(claim.fencing_epoch) !== epoch || claim.worker_id !== workerId) {
-      throw new CoordinatorError("STALE_FENCING", `fencing epoch ${String(epoch)} (worker ${workerId}) is not the current claim of run ${runId}${claim === undefined ? " (no claim)" : ` (current epoch ${claim.fencing_epoch}, worker ${claim.worker_id})`}`);
-    }
-    if (!claim.live) throw new CoordinatorError("CLAIM_EXPIRED", `the claim of run ${runId} (epoch ${epoch}) expired or was released`);
-    return claim;
-  }
-
-  private async activeApprovers(c: PoolClient, runId: string): Promise<string[]> {
-    const r = await c.query<{ reviewer_id: string }>(
-      `SELECT reviewer_id FROM (SELECT DISTINCT ON (reviewer_id) reviewer_id, kind FROM ${this.S}.decisions WHERE run_id = $1 AND applied AND kind IN ('APPROVE','REVOKE') ORDER BY reviewer_id, seq DESC) latest WHERE kind = 'APPROVE' ORDER BY reviewer_id`,
-      [runId],
-    );
-    return r.rows.map((x) => x.reviewer_id);
-  }
-
-  private async outboxOf(c: PoolClient, runId: string): Promise<OutboxRecord | undefined> {
-    const r = await c.query<OutboxRow>(`SELECT * FROM ${this.S}.outbox WHERE run_id = $1`, [runId]);
-    return r.rows[0] === undefined ? undefined : toOutbox(r.rows[0]);
-  }
-
-  /** One READ COMMITTED transaction. An error after COMMIT was sent without a server answer is COMMIT_UNCERTAIN: the write may or may not be durable, and every operation is safe to retry. */
-  private async tx<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
+  /** One READ COMMITTED transaction with the server-side timeouts. An error after COMMIT was sent without a server answer is COMMIT_UNCERTAIN: the write may or may not be durable, and every operation is safe to retry. */
+  private async tx<T>(family: Family, work: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pools[family].connect();
     const watch = watchClient(client);
     let destroy = false;
     let commitSent = false;
     try {
       await beginReadCommitted(client);
+      await client.query(this.settings);
       const result = await work(client);
       commitSent = true;
       await client.query("COMMIT");
       return result;
     } catch (err) {
       destroy = !(await safeRollback(client));
-      throw this.classify(err, commitSent);
+      throw classify(err, commitSent);
     } finally {
       watch.stop();
       client.release(destroy || watch.broken() ? true : undefined);
     }
   }
+}
 
-  private classify(err: unknown, commitSent: boolean): unknown {
-    if (err instanceof CoordinatorError) return err;
-    const code = (err as { code?: unknown }).code;
-    // A connection that was lost (class 08, or an administrator/crash shutdown 57P01-57P03) says nothing about COMMIT: it is the same as no answer at all.
-    const connectionLost = typeof code === "string" && (code.startsWith("08") || code === "57P01" || code === "57P02" || code === "57P03");
-    // Any other SQLSTATE means the server ANSWERED (including a deferred constraint raised by COMMIT itself): the outcome is known, and it is a refusal.
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) && !connectionLost) {
-      return new CoordinatorError("STORAGE_REJECTED", err instanceof Error ? err.message : String(err), { cause: err });
-    }
-    if (commitSent) return new CoordinatorError("COMMIT_UNCERTAIN", "the connection was lost after COMMIT was sent: the write may or may not be durable; retry (every operation is retry-safe)", { cause: err });
-    return err;
+/** Identifier checks, repeated on the client so that a bad id fails fast and never reaches the wire (the database validates again, and never normalizes). */
+const ACTOR_FIELDS = new Set(["requestedBy", "actor", "reviewerId"]);
+function str(value: unknown, what: string): string {
+  if (typeof value !== "string") throw new CoordinatorError("INVALID_INPUT", `${what} must be a string`);
+  if (ACTOR_FIELDS.has(what) ? !ACTOR_PATTERN.test(value) : what === "eventId" ? value.length < 1 || value.length > 400 || /[^\x21-\x7e]/.test(value) : !NAME_PATTERN.test(value)) {
+    throw new CoordinatorError("INVALID_INPUT", `${what} is not a valid ${ACTOR_FIELDS.has(what) ? "canonical (lowercase ASCII) actor id" : "identifier"}`);
   }
+  return value;
+}
+function version(v: number | undefined): number | null {
+  if (v === undefined) return null;
+  if (!Number.isSafeInteger(v) || v < 0) throw new CoordinatorError("INVALID_INPUT", "expectedVersion must be a non-negative integer");
+  return v;
+}
+function epoch(v: unknown): number {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) throw new CoordinatorError("INVALID_INPUT", "fencingEpoch must be a positive integer");
+  return v;
+}
+function lease(v: unknown): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < LIMITS.minLeaseMs || v > LIMITS.maxLeaseMs) throw new CoordinatorError("INVALID_INPUT", `leaseMs must be an integer between ${LIMITS.minLeaseMs} and ${LIMITS.maxLeaseMs}`);
+  return v;
+}
+
+const DOMAIN_CODES = new Set<CoordinatorErrorCode>(["INVALID_INPUT", "RUN_NOT_FOUND", "RUN_EXISTS", "NOT_REQUESTER", "ILLEGAL_TRANSITION", "POLICY_MISMATCH", "VERSION_CONFLICT", "NOT_CLAIMABLE", "CLAIM_HELD", "STALE_FENCING", "CLAIM_EXPIRED", "DECISION_ID_REUSED", "DECISION_LIMIT", "PAYLOAD_MISMATCH", "EVENT_NOT_FOUND", "NO_ATTEMPT"]);
+const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code === "57P01" || code === "57P02" || code === "57P03";
+
+/**
+ * Error classification. ONLY an error object that the pg driver built from a message of the SERVER (a DatabaseError) is an answer; anything else — a Node transport error such as EPIPE or
+ * ECONNRESET (whose 5-character code looks like an SQLSTATE and is not one), a timeout of the client, a plain Error — is NOT an answer, so after COMMIT was sent it is COMMIT_UNCERTAIN.
+ * A DatabaseError of class 08 or 57P01-03 (connection lost, administrator shutdown) says nothing about COMMIT either. Exported for tests.
+ */
+export function classify(err: unknown, commitSent: boolean): unknown {
+  if (err instanceof CoordinatorError) return err;
+  if (err instanceof DatabaseError && typeof err.code === "string" && !CONNECTION_LOST(err.code)) {
+    if (err.code === "CR001") {
+      const code = err.detail as CoordinatorErrorCode | undefined;
+      return code !== undefined && DOMAIN_CODES.has(code) ? new CoordinatorError(code, err.message, { cause: err }) : new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
+    }
+    if (err.code === "55P03") return new CoordinatorError("LOCK_TIMEOUT", "timed out waiting for the run's lock: retry", { cause: err });
+    if (err.code === "57014") return new CoordinatorError("STATEMENT_TIMEOUT", "the statement exceeded its time limit and was cancelled", { cause: err });
+    return new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
+  }
+  if (commitSent) return new CoordinatorError("COMMIT_UNCERTAIN", "the connection was lost after COMMIT was sent: the write may or may not be durable; retry (every operation is retry-safe)", { cause: err });
+  return err;
 }

@@ -2,8 +2,10 @@
 
 Status: **comparison only**. Decision D-3 of the owner: *provider-independent OIDC and KMS interfaces; compare concrete solutions before selecting one.* Nothing here is
 implemented, no provider is chosen, and nothing in `src/coordinator` depends on any of them (reviewer identities are `HOST_ASSERTED` until a later PR).
-Facts were checked against public documentation on 2026-11-29; **everything marked ⚠ must be re-verified against the vendor's current documentation, quotas and
-price list before a decision** (limits, prices and licences change).
+**Verification status — read this first.** An independent review found that an earlier wording of this paragraph ("facts were checked against public documentation") overstated what had been done. The honest statement is:
+* Only **two** facts were looked up in public documentation, on 2026-11-29: (a) symmetric AES-GCM keys are available in Azure Key Vault **Managed HSM**, not in the standard Key Vault ([Microsoft docs](https://learn.microsoft.com/en-us/azure/key-vault/managed-hsm/about-keys-details)); (b) HashiCorp moved Vault to the Business Source License in 2023 and OpenBao is a Linux-Foundation fork of the last MPL-2.0 line ([HashiCorp](https://www.hashicorp.com/en/blog/hashicorp-adopts-business-source-license), [The New Stack](https://thenewstack.io/meet-openbao-an-open-source-fork-of-hashicorp-vault/)). The AAD parameter of the Managed HSM encrypt API was **not** found.
+* **Every other statement below** about a vendor's features, limits, licences or prices comes from the author's general knowledge and was **not verified** against current documentation, whether or not it carries a ⚠. In particular nothing about Zitadel, Cognito, Okta/Auth0, Entra ID, Google, Keycloak, Ory, AWS KMS, Google Cloud KMS or Vault's Transit options was checked.
+* Nothing here is a recommendation and no provider is selected. Do not base a decision on this document without re-checking the relevant vendor pages, quotas and price lists and recording the date.
 
 ## 1. What the coordinator needs from each side
 
@@ -91,5 +93,5 @@ changes that constraint on purpose, and the tests that pin it (`schemaGuards.tes
 
 1. The owner names the organization's existing identity and cloud platforms (this decides most of the table).
 2. Spike (one afternoon each, no production code): enforce `max_age=0` + MFA on a test client; `seal`/`open` with a wrong AAD must fail.
-3. Re-verify every ⚠ above with the vendor's current documentation and price list, and record the date.
+3. Verify EVERY vendor statement in this document (not only the ⚠ ones) against current documentation and the price list, and record the date and the source of each.
 4. Write the selection with its reasons in a short ADR; the interfaces above stay unchanged.
