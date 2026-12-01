@@ -255,8 +255,9 @@ d("transitions", () => {
     const codes = await Promise.all(Array.from({ length: LIMITS.maxDecisions + 5 }, (_, i) => h.store.recordDecision({ runId: r, decisionId: `n${i}`, kind: "REVOKE", reviewerId: "ghost" }).then(() => "ok", (e: CoordinatorError) => e.code)));
     expect(codes.filter((k) => k === "ok")).toHaveLength(LIMITS.maxDecisions); // exactly 1000, not 999 and not 1001
     expect(new Set(codes.filter((k) => k !== "ok"))).toEqual(new Set(["DECISION_LIMIT"]));
-    expect(await code(h.store.recordDecision({ runId: r, decisionId: "yes", kind: "APPROVE", reviewerId: "alice" }))).toBe("DECISION_LIMIT"); // explicit, not silent
-    expect(await h.store.recordDecision({ runId: r, decisionId: "no", kind: "REJECT", reviewerId: "carol" })).toMatchObject({ applied: true, run: { state: "REJECTED" } }); // the refusal still fits
+    expect(await code(h.store.recordDecision({ runId: r, decisionId: "again", kind: "REVOKE", reviewerId: "ghost" }))).toBe("DECISION_LIMIT"); // another NOT-applied row: explicit, not silent
+    expect(await code(h.store.recordDecision({ runId: r, decisionId: "yes", kind: "APPROVE", reviewerId: "alice" }))).toBe("NO_ERROR"); // an APPLIED decision is not crowded out by the spam: it has its own budget
+    expect(await h.store.recordDecision({ runId: r, decisionId: "no", kind: "REJECT", reviewerId: "carol" })).toMatchObject({ applied: true, run: { state: "REJECTED" } }); // and the refusal still fits
   }, 120_000);
 
   it("B2: after the run is DECIDED, 1000 spam approvals do not make a late refusal fail; refusals themselves are bounded at exactly 100", async () => {

@@ -13,8 +13,6 @@
  * id; reviewer ids are host assertions (`identity_assurance` is pinned to 'HOST_ASSERTED'). Without a real authentication of the reviewer (a later PR) this is NOT an approval
  * system that may be used in production.
  */
-import { createHash } from "node:crypto";
-
 export const DEFAULT_COORDINATOR_SCHEMA = "authority_coordinator";
 export const COORDINATOR_SCHEMA_VERSION = 1;
 
@@ -26,7 +24,7 @@ export const LIMITS = {
   maxDecisions: 1000,
   /** Decision rows of kind REJECT per run: counted APART, so a valid refusal never fails for the number of approvals or revocations recorded before it (nor after the run is terminal). */
   maxRefusals: 100,
-  /** Bound of the JSON `result` of a completion measured by the database on its `jsonb::text` form; the client enforces half of it on the compact form, so a document accepted by the client always fits. */
+  /** Bound of the JSON `result` of a completion, measured by the database on its `jsonb::text` form. The client refuses what is over half of it on the compact form: a NECESSARY check, not a sufficient one (the database form can be larger, e.g. 1e300). */
   maxPayloadBytes: 64 * 1024,
   maxClientResultBytes: 32 * 1024,
   minLeaseMs: 10,
@@ -68,7 +66,7 @@ CREATE SCHEMA ${S} AUTHORIZATION ${O};
 REVOKE ALL ON SCHEMA ${S} FROM PUBLIC;
 SET LOCAL ROLE ${O};
 
-CREATE TABLE ${S}.schema_info (version integer NOT NULL, ddl_sha256 text NOT NULL, catalog_sha256 text NOT NULL);
+CREATE TABLE ${S}.schema_info (version integer NOT NULL); -- informational: nothing the audit decides is read from here (a schema can write its own fingerprints; see install.ts)
 CREATE TABLE ${S}.config (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), ordinary_min smallint NOT NULL CHECK (ordinary_min IN (1, 2)));
 INSERT INTO ${S}.config (ordinary_min) VALUES (${ordinaryMin});
 
@@ -84,8 +82,8 @@ CREATE TABLE ${S}.runs (
   decided_fencing_epoch bigint CHECK (decided_fencing_epoch >= 1),
   -- LATCH: how many refusals / revocations by an approver arrived AFTER the decision. Monotonic, saturating, never subject to any row budget: it is what a dispatcher reads to know that the
   -- decision is contested, even when the log of late refusals is full. Only a DECIDED run can have a non-zero value.
-  late_refusal_count integer NOT NULL DEFAULT 0 CHECK (late_refusal_count >= 0),
-  late_revocation_count integer NOT NULL DEFAULT 0 CHECK (late_revocation_count >= 0),
+  late_refusal_count bigint NOT NULL DEFAULT 0 CHECK (late_refusal_count >= 0),
+  late_revocation_count bigint NOT NULL DEFAULT 0 CHECK (late_revocation_count >= 0),
   aborted_by text CHECK (aborted_by ~ '${ACTOR_RE}'),
   abort_reason text CHECK (char_length(abort_reason) <= 2000),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -133,13 +131,27 @@ CREATE TABLE ${S}.outbox (
   run_id text NOT NULL REFERENCES ${S}.runs (run_id),
   kind text NOT NULL CHECK (kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED','RUN_LATE_REFUSAL','RUN_LATE_REVOCATION')),
   payload jsonb NOT NULL,
-  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','DISPATCHED')),
+  -- PENDING: not delivered, maybe attempted. DISPATCHED: delivered (confirmed). CANCELLED: withdrawn BEFORE any attempt (so provably never delivered). UNCERTAIN: attempted, outcome unknown — it can only become
+  -- DISPATCHED or, through an audited operator resolution, RESOLVED_NOT_DELIVERED; it can NEVER become CANCELLED or PENDING (an uncertain delivery is never turned into a guaranteed absence).
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','DISPATCHED','CANCELLED','UNCERTAIN','RESOLVED_NOT_DELIVERED')),
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   dispatched_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CHECK ((status = 'DISPATCHED') = (dispatched_at IS NOT NULL))
 );
 -- A run has at most ONE decision event (decided or rejected); late refusals are separate events (one per refusing decision).
+-- The audited history of every delivery-status change (who, why, when): append-only, written by the same functions that change the status, never rewritten.
+CREATE TABLE ${S}.outbox_history (
+  seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_id text NOT NULL REFERENCES ${S}.outbox (event_id),
+  from_status text NOT NULL,
+  to_status text NOT NULL,
+  actor text NOT NULL CHECK (actor ~ '${ACTOR_RE}'),
+  note text CHECK (char_length(note) <= 2000),
+  attempts_then integer NOT NULL,
+  at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX outbox_history_by_event ON ${S}.outbox_history (event_id, seq);
 CREATE UNIQUE INDEX outbox_one_decision_event ON ${S}.outbox (run_id) WHERE kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED');
 CREATE INDEX outbox_pending ON ${S}.outbox (seq) WHERE status = 'PENDING';
 
@@ -160,6 +172,14 @@ $f$;
 CREATE FUNCTION ${S}.require_actor(p_value text, p_what text) RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $f$
 BEGIN
   IF p_value IS NULL OR p_value !~ '${ACTOR_RE}' THEN PERFORM ${S}.fail('INVALID_INPUT', p_what || ' is not a valid (canonical, lowercase) actor id'); END IF;
+END
+$f$;
+
+-- The functions' guarantees (the run row lock serializes claim operations, a claim read is current) assume READ COMMITTED: under REPEATABLE READ or SERIALIZABLE a transaction opened BEFORE another session's
+-- release/takeover could still read the old claim and decide with it. They refuse to run at any other level (the store always opens READ COMMITTED).
+CREATE FUNCTION ${S}.require_read_committed() RETURNS void LANGUAGE plpgsql SET search_path = '' AS $f$
+BEGIN
+  IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN PERFORM ${S}.fail('ISOLATION_LEVEL', 'the coordinator functions require a READ COMMITTED transaction'); END IF;
 END
 $f$;
 
@@ -348,11 +368,20 @@ BEGIN
   IF NEW.event_id <> OLD.event_id OR NEW.run_id <> OLD.run_id OR NEW.kind <> OLD.kind OR NEW.payload <> OLD.payload OR NEW.created_at <> OLD.created_at THEN
     RAISE EXCEPTION 'coordinator: an outbox event is immutable (only its delivery status changes)' USING ERRCODE = 'P0001';
   END IF;
-  IF OLD.status = 'DISPATCHED' AND (NEW.status <> 'DISPATCHED' OR NEW.dispatched_at IS DISTINCT FROM OLD.dispatched_at OR NEW.attempts <> OLD.attempts) THEN
-    RAISE EXCEPTION 'coordinator: a dispatched outbox event stays dispatched' USING ERRCODE = 'P0001';
+  -- The delivery status machine. An UNCERTAIN delivery (attempted, outcome unknown) can become DISPATCHED (confirmed) or RESOLVED_NOT_DELIVERED (audited operator resolution): NEVER CANCELLED or PENDING.
+  -- CANCELLED is only reachable from PENDING with NO attempt (so "never delivered" is provable). DISPATCHED, CANCELLED and RESOLVED_NOT_DELIVERED are final.
+  IF NEW.status <> OLD.status AND NOT (NEW.status = ANY (CASE OLD.status
+      WHEN 'PENDING' THEN ARRAY['DISPATCHED','CANCELLED','UNCERTAIN']
+      WHEN 'UNCERTAIN' THEN ARRAY['DISPATCHED','RESOLVED_NOT_DELIVERED']
+      ELSE ARRAY[]::pg_catalog.text[] END)) THEN
+    RAISE EXCEPTION 'coordinator: illegal delivery transition % -> %', OLD.status, NEW.status USING ERRCODE = 'P0001';
   END IF;
-  IF NEW.attempts < OLD.attempts OR NEW.attempts > OLD.attempts + 1 THEN RAISE EXCEPTION 'coordinator: attempts advance by one at a time' USING ERRCODE = 'P0001'; END IF;
+  IF NEW.status = 'CANCELLED' AND (OLD.attempts <> 0 OR NEW.attempts <> 0) THEN RAISE EXCEPTION 'coordinator: an event with an attempt cannot be cancelled' USING ERRCODE = 'P0001'; END IF;
+  IF NEW.status = 'UNCERTAIN' AND NEW.attempts < 1 THEN RAISE EXCEPTION 'coordinator: nothing was attempted, so nothing is uncertain' USING ERRCODE = 'P0001'; END IF;
   IF NEW.status = 'DISPATCHED' AND OLD.status = 'PENDING' AND NEW.attempts = 0 THEN RAISE EXCEPTION 'coordinator: an event is dispatched after at least one attempt' USING ERRCODE = 'P0001'; END IF;
+  IF OLD.status <> 'PENDING' AND NEW.attempts <> OLD.attempts THEN RAISE EXCEPTION 'coordinator: attempts only advance while an event is PENDING' USING ERRCODE = 'P0001'; END IF;
+  IF OLD.status = 'DISPATCHED' AND NEW.dispatched_at IS DISTINCT FROM OLD.dispatched_at THEN RAISE EXCEPTION 'coordinator: a dispatched outbox event stays dispatched' USING ERRCODE = 'P0001'; END IF;
+  IF NEW.attempts < OLD.attempts OR NEW.attempts > OLD.attempts + 1 THEN RAISE EXCEPTION 'coordinator: attempts advance by one at a time' USING ERRCODE = 'P0001'; END IF;
   RETURN NEW;
 END
 $f$;
@@ -389,6 +418,8 @@ CREATE TRIGGER decisions_no_truncate BEFORE TRUNCATE ON ${S}.decisions FOR EACH 
 CREATE TRIGGER claims_guard BEFORE INSERT OR UPDATE ON ${S}.claims FOR EACH ROW EXECUTE FUNCTION ${S}.claims_guard();
 CREATE TRIGGER claims_no_delete BEFORE DELETE ON ${S}.claims FOR EACH ROW EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE TRIGGER claims_no_truncate BEFORE TRUNCATE ON ${S}.claims FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();
+CREATE TRIGGER outbox_history_append_only BEFORE UPDATE OR DELETE ON ${S}.outbox_history FOR EACH ROW EXECUTE FUNCTION ${S}.forbid_mutation();
+CREATE TRIGGER outbox_history_no_truncate BEFORE TRUNCATE ON ${S}.outbox_history FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE TRIGGER outbox_guard BEFORE INSERT OR UPDATE ON ${S}.outbox FOR EACH ROW EXECUTE FUNCTION ${S}.outbox_guard();
 CREATE TRIGGER outbox_no_delete BEFORE DELETE ON ${S}.outbox FOR EACH ROW EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE TRIGGER outbox_no_truncate BEFORE TRUNCATE ON ${S}.outbox FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();
@@ -406,6 +437,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_actor(p_requester, 'requester id');
   INSERT INTO ${S}.runs (run_id, requested_by, state) VALUES (p_run, p_requester, 'PENDING') ON CONFLICT (run_id) DO NOTHING RETURNING * INTO r;
@@ -427,6 +459,7 @@ DECLARE
   minimum pg_catalog.int4;
   req pg_catalog.int4;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_actor(p_actor, 'actor id');
   PERFORM ${S}.require_digest(p_action_digest);
@@ -457,6 +490,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_actor(p_actor, 'actor id');
   IF p_reason IS NOT NULL AND char_length(p_reason) > 2000 THEN PERFORM ${S}.fail('INVALID_INPUT', 'reason is too long'); END IF;
@@ -477,8 +511,9 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   r ${S}.runs%ROWTYPE;
   prior ${S}.decisions%ROWTYPE;
-  n_other pg_catalog.int4;
   n_refusals pg_catalog.int4;
+  n_noapplied pg_catalog.int4;
+  n_applied pg_catalog.int4;
   active pg_catalog.int4;
   has_active pg_catalog.bool;
   v_applied pg_catalog.bool := false;
@@ -489,6 +524,7 @@ DECLARE
   v_event pg_catalog.text;
   v_payload pg_catalog.jsonb;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_decision, 'decision id');
   PERFORM ${S}.require_actor(p_reviewer, 'reviewer id');
@@ -509,7 +545,8 @@ BEGIN
           OR (prior.kind = 'REVOKE' AND NOT prior.applied AND o.event_id = ${S}.late_revocation_event_id(p_run, p_decision))));
     RETURN;
   END IF;
-  IF p_expected IS NOT NULL AND p_expected <> r.version THEN PERFORM ${S}.fail('VERSION_CONFLICT', 'the run changed since it was read'); END IF;
+  -- A refusal is never bounced by a stale version: it is evaluated against the CURRENT state, whatever the caller last read.
+  IF p_expected IS NOT NULL AND p_kind <> 'REJECT' AND p_expected <> r.version THEN PERFORM ${S}.fail('VERSION_CONFLICT', 'the run changed since it was read'); END IF;
 
   active := ${S}.active_approvals(p_run);
   has_active := EXISTS (SELECT 1 FROM ${S}.active_approver_ids(p_run) a(id) WHERE a.id = p_reviewer);
@@ -534,20 +571,24 @@ BEGIN
   -- A SIGNAL is a refusal, or a revocation by an approver, that arrives after the decision. It must never be lost and never fail: it raises a latch on the run (counters, not rows) that a dispatcher reads.
   v_signal := (p_kind = 'REJECT' AND r.state = 'DECIDED') OR (p_kind = 'REVOKE' AND r.state = 'DECIDED' AND has_active);
 
-  -- Approvals/revocations and refusals have SEPARATE row budgets: a valid refusal never fails because of the number of earlier approvals. When a budget is exhausted a SIGNAL still takes effect
-  -- through the latch (no row, no event, an explicit NOT_RECORDED answer); anything else is an explicit DECISION_LIMIT error and records nothing.
-  SELECT count(*) FILTER (WHERE d.kind <> 'REJECT'), count(*) FILTER (WHERE d.kind = 'REJECT') INTO n_other, n_refusals FROM ${S}.decisions d WHERE d.run_id = p_run;
+  -- Three SEPARATE row budgets, so that nothing can crowd out a decision that matters: refusals (100), rows that were NOT applied (1000: the sink for spam and late attempts) and applied approvals/revocations
+  -- (1000). Flooding the sink never blocks an applied decision, and no budget can block a refusal. A SIGNAL (see above) that finds its budget exhausted still raises the latch (no row, no event,
+  -- an explicit NOT_RECORDED answer); anything else is an explicit DECISION_LIMIT error and records nothing.
+  SELECT count(*) FILTER (WHERE d.kind = 'REJECT'), count(*) FILTER (WHERE d.kind <> 'REJECT' AND NOT d.applied), count(*) FILTER (WHERE d.kind <> 'REJECT' AND d.applied)
+    INTO n_refusals, n_noapplied, n_applied FROM ${S}.decisions d WHERE d.run_id = p_run;
   IF p_kind = 'REJECT' AND n_refusals >= ${L.maxRefusals} THEN
     IF v_signal THEN
-      UPDATE ${S}.runs SET late_refusal_count = least(late_refusal_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
+      UPDATE ${S}.runs SET late_refusal_count = late_refusal_count + 1, version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
     END IF;
     RETURN QUERY SELECT false, 'NOT_RECORDED:REFUSAL_BUDGET_EXHAUSTED'::pg_catalog.text, true, false, r.state, r.version, NULL::pg_catalog.text;
     RETURN;
-  ELSIF p_kind = 'REVOKE' AND v_signal AND n_other >= ${L.maxDecisions} THEN
-    UPDATE ${S}.runs SET late_revocation_count = least(late_revocation_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
+  ELSIF p_kind = 'REVOKE' AND v_signal AND n_noapplied >= ${L.maxDecisions} THEN
+    UPDATE ${S}.runs SET late_revocation_count = late_revocation_count + 1, version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
     RETURN QUERY SELECT false, 'NOT_RECORDED:REVOCATION_BUDGET_EXHAUSTED'::pg_catalog.text, false, false, r.state, r.version, NULL::pg_catalog.text;
     RETURN;
-  ELSIF p_kind <> 'REJECT' AND n_other >= ${L.maxDecisions} THEN
+  ELSIF p_kind <> 'REJECT' AND NOT v_applied AND n_noapplied >= ${L.maxDecisions} THEN
+    PERFORM ${S}.fail('DECISION_LIMIT', 'too many decisions recorded for this run');
+  ELSIF p_kind <> 'REJECT' AND v_applied AND n_applied >= ${L.maxDecisions} THEN
     PERFORM ${S}.fail('DECISION_LIMIT', 'too many decisions recorded for this run');
   END IF;
 
@@ -569,14 +610,14 @@ BEGIN
     v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REFUSAL', 'decisionId', p_decision, 'rejectedBy', p_reviewer, 'rejectedByAssurance', 'HOST_ASSERTED', 'reason', p_reason, 'requestedBy', r.requested_by,
       'actionDigest', r.action_digest, 'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_LATE_REFUSAL', v_payload);
-    UPDATE ${S}.runs SET late_refusal_count = least(late_refusal_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
+    UPDATE ${S}.runs SET late_refusal_count = late_refusal_count + 1, version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
   ELSIF p_kind = 'REVOKE' AND r.state = 'DECIDED' AND has_active THEN
     -- An approver withdraws after the decision: the approvers recorded in the decision event are a snapshot, so the withdrawal gets its own durable event.
     v_event := ${S}.late_revocation_event_id(p_run, p_decision);
     v_payload := jsonb_build_object('runId', p_run, 'outcome', 'LATE_REVOCATION', 'decisionId', p_decision, 'revokedBy', p_reviewer, 'revokedByAssurance', 'HOST_ASSERTED', 'reason', p_reason, 'requestedBy', r.requested_by,
       'actionDigest', r.action_digest, 'runOutcome', r.outcome, 'decidedFencingEpoch', r.decided_fencing_epoch, 'cancelsEffect', false);
     INSERT INTO ${S}.outbox (event_id, run_id, kind, payload) VALUES (v_event, p_run, 'RUN_LATE_REVOCATION', v_payload);
-    UPDATE ${S}.runs SET late_revocation_count = least(late_revocation_count + 1, 2147483646), version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
+    UPDATE ${S}.runs SET late_revocation_count = late_revocation_count + 1, version = version + 1 WHERE run_id = p_run RETURNING * INTO r;
   END IF;
   RETURN QUERY SELECT v_applied, v_disp, v_late, false, r.state, r.version, v_event;
 END
@@ -591,6 +632,7 @@ DECLARE
   v_live pg_catalog.bool;
   v_hash pg_catalog.text;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
   PERFORM ${S}.require_token(p_token);
@@ -599,7 +641,7 @@ BEGIN
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
   IF r.state <> 'APPROVED' THEN PERFORM ${S}.fail('NOT_CLAIMABLE', 'only an APPROVED run can be claimed'); END IF;
-  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
+  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN
     INSERT INTO ${S}.claims (run_id, worker_id, claim_token_hash, fencing_epoch, lease_expires_at)
     VALUES (p_run, p_worker, v_hash, 1, clock_timestamp() + make_interval(secs => p_lease_ms / 1000.0));
@@ -626,6 +668,7 @@ DECLARE
   c pg_catalog.record;
   v_hash pg_catalog.text;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
   PERFORM ${S}.require_token(p_token);
@@ -633,7 +676,7 @@ BEGIN
   IF p_lease_ms IS NULL OR p_lease_ms < ${L.minLeaseMs} OR p_lease_ms > ${L.maxLeaseMs} THEN PERFORM ${S}.fail('INVALID_INPUT', 'lease duration out of bounds'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
-  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
+  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run FOR UPDATE;
   IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> v_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
   IF c.released OR c.lease_expires_at <= clock_timestamp() THEN PERFORM ${S}.fail('CLAIM_EXPIRED', 'the claim expired or was released'); END IF;
   -- A run that can no longer be decided (refused, aborted, revoked back to awaiting approval) tells its worker to stop.
@@ -651,13 +694,14 @@ DECLARE
   c pg_catalog.record;
   v_hash pg_catalog.text;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
   PERFORM ${S}.require_token(p_token);
   v_hash := ${S}.token_hash(p_token);
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
-  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
+  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run FOR UPDATE;
   IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> v_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
   IF c.released THEN RETURN QUERY SELECT true; RETURN; END IF;
   UPDATE ${S}.claims SET released = true WHERE run_id = p_run AND fencing_epoch = p_epoch;
@@ -677,6 +721,7 @@ DECLARE
   v_payload pg_catalog.jsonb;
   v_hash pg_catalog.text;
 BEGIN
+  PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_name(p_run, 'run id');
   PERFORM ${S}.require_name(p_worker, 'worker id');
   PERFORM ${S}.require_token(p_token);
@@ -685,13 +730,13 @@ BEGIN
   IF octet_length(coalesce(p_result, 'null'::pg_catalog.jsonb)::pg_catalog.text) > ${L.maxPayloadBytes} THEN PERFORM ${S}.fail('INVALID_INPUT', 'result is too large'); END IF;
   SELECT * INTO r FROM ${S}.runs x WHERE x.run_id = p_run FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('RUN_NOT_FOUND', 'run not found'); END IF;
-  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run;
+  SELECT cl.worker_id, cl.claim_token_hash, cl.fencing_epoch, cl.lease_expires_at, cl.released INTO c FROM ${S}.claims cl WHERE cl.run_id = p_run FOR SHARE;
   IF NOT FOUND OR c.fencing_epoch <> p_epoch OR c.worker_id <> p_worker OR c.claim_token_hash <> v_hash THEN PERFORM ${S}.fail('STALE_FENCING', 'not the current claim of this run'); END IF;
   IF r.action_digest IS DISTINCT FROM ${S}.action_hash(p_action) THEN PERFORM ${S}.fail('ACTION_MISMATCH', 'the action is not the one whose digest was approved'); END IF;
   v_payload := ${S}.approved_payload(p_run, r.required_approvals, r.action_digest, r.requested_by, p_epoch, p_result);
   IF r.state = 'DECIDED' THEN
     -- A retry by the very holder that decided: same epoch, same worker, same secret token, same action, same result.
-    IF r.decided_fencing_epoch IS DISTINCT FROM p_epoch THEN PERFORM ${S}.fail('STALE_FENCING', 'not the claim that decided this run'); END IF;
+    -- (No separate check that p_epoch is the epoch that decided: while DECIDED no claim operation can change the claims row's epoch (claims_guard needs an APPROVED run for a new epoch), and p_epoch was just matched against it.)
     SELECT * INTO o FROM ${S}.outbox x WHERE x.run_id = p_run AND x.kind = 'RUN_APPROVED_DECIDED';
     IF NOT FOUND OR o.payload <> v_payload THEN PERFORM ${S}.fail('PAYLOAD_MISMATCH', 'the run was already decided with a different result'); END IF;
     RETURN QUERY SELECT r.state, r.version, o.event_id, o.seq, o.payload, true;
@@ -705,6 +750,18 @@ BEGIN
 END
 $f$;
 
+CREATE FUNCTION ${S}.outbox_status_change(p_event text, p_to text, p_actor text, p_note text) RETURNS void LANGUAGE plpgsql SET search_path = '' AS $f$
+DECLARE
+  o ${S}.outbox%ROWTYPE;
+BEGIN
+  SELECT * INTO o FROM ${S}.outbox x WHERE x.event_id = p_event FOR UPDATE;
+  INSERT INTO ${S}.outbox_history (event_id, from_status, to_status, actor, note, attempts_then) VALUES (p_event, o.status, p_to, p_actor, p_note, o.attempts);
+  UPDATE ${S}.outbox SET status = p_to, dispatched_at = CASE WHEN p_to = 'DISPATCHED' THEN clock_timestamp() ELSE dispatched_at END WHERE event_id = p_event;
+END
+$f$;
+
+-- Records a delivery ATTEMPT (before acting). A decision contested after the fact cannot be attempted any more (atomic with the signal: the signal holds the run lock, this reads it under a share lock);
+-- the events about late signals themselves stay deliverable. An UNCERTAIN event must be resolved first; a CANCELLED or resolved one is final.
 CREATE FUNCTION ${S}.outbox_record_attempt(p_event text) RETURNS pg_catalog.int4
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
@@ -712,32 +769,98 @@ DECLARE
   o record;
   r record;
 BEGIN
-  SELECT x.run_id, x.kind, x.status INTO o FROM ${S}.outbox x WHERE x.event_id = p_event;
+  PERFORM ${S}.require_read_committed();
+  SELECT x.run_id, x.kind, x.status, x.attempts INTO o FROM ${S}.outbox x WHERE x.event_id = p_event;
   IF NOT FOUND THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
-  -- Run row first (the lock order of every other function), then the event. A decision that has been contested after the fact (a late refusal or a late revocation) can no longer be ATTEMPTED:
-  -- a dispatcher that records an attempt before it acts is stopped here, atomically with the signal. (An attempt already recorded cannot be undone: see the limit on effects already engaged.)
+  -- Run row first (the lock order of every other function), then the event.
   SELECT x.late_refusal_count, x.late_revocation_count INTO r FROM ${S}.runs x WHERE x.run_id = o.run_id FOR SHARE;
   IF o.kind = 'RUN_APPROVED_DECIDED' AND o.status = 'PENDING' AND (r.late_refusal_count > 0 OR r.late_revocation_count > 0) THEN
     PERFORM ${S}.fail('BLOCKED_BY_LATE_SIGNAL', 'the decision was contested after it was taken: do not act on it');
   END IF;
-  UPDATE ${S}.outbox SET attempts = attempts + 1 WHERE event_id = p_event AND status = 'PENDING' RETURNING attempts INTO n;
-  IF n IS NULL THEN
-    SELECT x.attempts INTO n FROM ${S}.outbox x WHERE x.event_id = p_event;
-  END IF;
+  SELECT x.status, x.attempts INTO o FROM ${S}.outbox x WHERE x.event_id = p_event FOR UPDATE; -- re-read under the lock: the status may have moved
+  IF o.status = 'DISPATCHED' THEN RETURN o.attempts; END IF;
+  IF o.status = 'UNCERTAIN' THEN PERFORM ${S}.fail('UNCERTAIN_EVENT', 'a delivery of unknown outcome must be resolved before another attempt'); END IF;
+  IF o.status <> 'PENDING' THEN PERFORM ${S}.fail('NOT_PENDING', 'this event is final and will not be attempted'); END IF;
+  UPDATE ${S}.outbox SET attempts = attempts + 1 WHERE event_id = p_event RETURNING attempts INTO n;
   RETURN n;
 END
 $f$;
 
-CREATE FUNCTION ${S}.outbox_mark_dispatched(p_event text) RETURNS boolean
+-- Confirms a delivery. Allowed after an attempt, or to confirm an UNCERTAIN one. Never refused because of a late signal: a delivered effect is a fact, and hiding it would invite a second delivery.
+CREATE FUNCTION ${S}.outbox_mark_dispatched(p_event text, p_actor text, p_note text) RETURNS pg_catalog.bool
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   o ${S}.outbox%ROWTYPE;
 BEGIN
+  PERFORM ${S}.require_read_committed();
+  PERFORM ${S}.require_actor(p_actor, 'actor id');
+  IF p_note IS NOT NULL AND char_length(p_note) > 2000 THEN PERFORM ${S}.fail('INVALID_INPUT', 'note is too long'); END IF;
   SELECT * INTO o FROM ${S}.outbox x WHERE x.event_id = p_event FOR UPDATE;
   IF NOT FOUND THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
   IF o.status = 'DISPATCHED' THEN RETURN true; END IF;
-  IF o.attempts < 1 THEN PERFORM ${S}.fail('NO_ATTEMPT', 'an event is dispatched after at least one recorded attempt'); END IF;
-  UPDATE ${S}.outbox SET status = 'DISPATCHED', dispatched_at = clock_timestamp() WHERE event_id = p_event;
+  IF o.status IN ('CANCELLED','RESOLVED_NOT_DELIVERED') THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'this event was closed as not delivered'); END IF;
+  IF o.status = 'PENDING' AND o.attempts < 1 THEN PERFORM ${S}.fail('NO_ATTEMPT', 'an event is dispatched after at least one recorded attempt'); END IF;
+  PERFORM ${S}.outbox_status_change(p_event, 'DISPATCHED', p_actor, p_note);
+  RETURN false;
+END
+$f$;
+
+-- Withdraws an event BEFORE any attempt (so it was provably never delivered), e.g. a contested decision that the dispatcher will not act on.
+CREATE FUNCTION ${S}.outbox_cancel(p_event text, p_actor text, p_reason text) RETURNS pg_catalog.bool
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
+DECLARE
+  o ${S}.outbox%ROWTYPE;
+BEGIN
+  PERFORM ${S}.require_read_committed();
+  PERFORM ${S}.require_actor(p_actor, 'actor id');
+  IF p_reason IS NULL OR char_length(p_reason) < 3 OR char_length(p_reason) > 2000 THEN PERFORM ${S}.fail('INVALID_INPUT', 'a reason of 3 to 2000 characters is required'); END IF;
+  SELECT * INTO o FROM ${S}.outbox x WHERE x.event_id = p_event FOR UPDATE;
+  IF NOT FOUND THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
+  IF o.status = 'CANCELLED' THEN RETURN true; END IF;
+  IF o.status <> 'PENDING' THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'only a PENDING event can be cancelled'); END IF;
+  IF o.attempts > 0 THEN PERFORM ${S}.fail('ATTEMPTED_EVENT', 'an event that was attempted cannot be cancelled: mark its delivery uncertain'); END IF;
+  PERFORM ${S}.outbox_status_change(p_event, 'CANCELLED', p_actor, p_reason);
+  RETURN false;
+END
+$f$;
+
+-- Says: "I attempted this delivery and I do not know whether it happened". Never undone by a retry or a cancellation.
+CREATE FUNCTION ${S}.outbox_mark_uncertain(p_event text, p_actor text, p_reason text) RETURNS pg_catalog.bool
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
+DECLARE
+  o ${S}.outbox%ROWTYPE;
+BEGIN
+  PERFORM ${S}.require_read_committed();
+  PERFORM ${S}.require_actor(p_actor, 'actor id');
+  IF p_reason IS NULL OR char_length(p_reason) < 3 OR char_length(p_reason) > 2000 THEN PERFORM ${S}.fail('INVALID_INPUT', 'a reason of 3 to 2000 characters is required'); END IF;
+  SELECT * INTO o FROM ${S}.outbox x WHERE x.event_id = p_event FOR UPDATE;
+  IF NOT FOUND THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
+  IF o.status = 'UNCERTAIN' THEN RETURN true; END IF;
+  IF o.status <> 'PENDING' THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'only a PENDING event can become uncertain'); END IF;
+  IF o.attempts < 1 THEN PERFORM ${S}.fail('NO_ATTEMPT', 'nothing was attempted: cancel the event instead'); END IF;
+  PERFORM ${S}.outbox_status_change(p_event, 'UNCERTAIN', p_actor, p_reason);
+  RETURN false;
+END
+$f$;
+
+-- The audited, controlled administrative closure of an UNCERTAIN delivery (operator role only). It does not rewrite anything: the UNCERTAIN period stays in outbox_history, with who closed it, how and on what
+-- stated evidence. The evidence is a statement of the operator, which nothing here can check.
+CREATE FUNCTION ${S}.outbox_resolve_uncertain(p_event text, p_resolution text, p_actor text, p_evidence text) RETURNS pg_catalog.bool
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
+DECLARE
+  o ${S}.outbox%ROWTYPE;
+  v_to text;
+BEGIN
+  PERFORM ${S}.require_read_committed();
+  PERFORM ${S}.require_actor(p_actor, 'actor id');
+  IF p_resolution IS NULL OR p_resolution NOT IN ('DELIVERED','NOT_DELIVERED') THEN PERFORM ${S}.fail('INVALID_INPUT', 'resolution must be DELIVERED or NOT_DELIVERED'); END IF;
+  IF p_evidence IS NULL OR char_length(p_evidence) < 10 OR char_length(p_evidence) > 2000 THEN PERFORM ${S}.fail('INVALID_INPUT', 'evidence of 10 to 2000 characters is required'); END IF;
+  v_to := CASE p_resolution WHEN 'DELIVERED' THEN 'DISPATCHED' ELSE 'RESOLVED_NOT_DELIVERED' END;
+  SELECT * INTO o FROM ${S}.outbox x WHERE x.event_id = p_event FOR UPDATE;
+  IF NOT FOUND THEN PERFORM ${S}.fail('EVENT_NOT_FOUND', 'no such outbox event'); END IF;
+  IF o.status = v_to THEN RETURN true; END IF;
+  IF o.status <> 'UNCERTAIN' THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'only an UNCERTAIN event can be resolved'); END IF;
+  PERFORM ${S}.outbox_status_change(p_event, v_to, p_actor, p_evidence);
   RETURN false;
 END
 $f$;
@@ -752,7 +875,8 @@ export const ROLE_FUNCTIONS = {
   requester: ["create_run(text, text)", "request_approval(text, text, text, integer, bigint, text)", "abort_run(text, text, text, bigint)"],
   reviewer: ["record_decision(text, text, text, text, text, bigint)"],
   worker: ["claim_run(text, text, text, integer)", "renew_claim(text, text, bigint, text, integer)", "release_claim(text, text, bigint, text)", "complete_decision(text, text, bigint, text, text, jsonb)"],
-  dispatcher: ["outbox_record_attempt(text)", "outbox_mark_dispatched(text)"],
+  dispatcher: ["outbox_record_attempt(text)", "outbox_mark_dispatched(text, text, text)", "outbox_cancel(text, text, text)", "outbox_mark_uncertain(text, text, text)"],
+  operator: ["outbox_resolve_uncertain(text, text, text, text)"],
 } as const;
 export type CoordinatorRoleFamily = keyof typeof ROLE_FUNCTIONS | "reader";
 export interface CoordinatorRoles {
@@ -760,12 +884,8 @@ export interface CoordinatorRoles {
   readonly reviewer: string;
   readonly worker: string;
   readonly dispatcher: string;
+  readonly operator: string;
   readonly reader: string;
-}
-
-/** Fingerprint stored in schema_info: the exact DDL this build installs for these options. */
-export function coordinatorDdlFingerprint(options: CoordinatorInstallOptions): string {
-  return createHash("sha256").update(coordinatorSchemaSql(options)).digest("hex");
 }
 
 /**
@@ -776,14 +896,14 @@ export function coordinatorGrantsSql(schema: string, owner: string, roles: Coord
   const S = assertIdentifier(schema, "schema name");
   assertIdentifier(owner, "owner role");
   const names = Object.values(roles).map((r) => assertIdentifier(r, "role name"));
-  if (new Set([...names, owner]).size !== names.length + 1) throw new Error("the owner and the five application roles must all be distinct roles");
+  if (new Set([...names, owner]).size !== names.length + 1) throw new Error("the owner and the six application roles must all be distinct roles");
   // Defaults for sessions of the application roles (the store overrides them per call; a session may change them, so they bound a careless caller, not a hostile one).
   const lines = names.map((role) => `ALTER ROLE ${role} SET lock_timeout = '5s'; ALTER ROLE ${role} SET statement_timeout = '15s'; ALTER ROLE ${role} SET idle_in_transaction_session_timeout = '30s';`);
   lines.push(`SET LOCAL ROLE ${owner};`);
   // SELECT on every table EXCEPT the claim token hash: that column is a bearer credential's digest and no application role may read it.
-  for (const role of names) lines.push(`GRANT USAGE ON SCHEMA ${S} TO ${role};`, `GRANT SELECT ON ${S}.schema_info, ${S}.config, ${S}.runs, ${S}.decisions, ${S}.outbox TO ${role};`,
+  for (const role of names) lines.push(`GRANT USAGE ON SCHEMA ${S} TO ${role};`, `GRANT SELECT ON ${S}.schema_info, ${S}.config, ${S}.runs, ${S}.decisions, ${S}.outbox, ${S}.outbox_history TO ${role};`,
     `GRANT SELECT (run_id, worker_id, fencing_epoch, lease_expires_at, released, updated_at) ON ${S}.claims TO ${role};`);
-  for (const family of ["requester", "reviewer", "worker", "dispatcher"] as const) for (const fn of ROLE_FUNCTIONS[family]) lines.push(`GRANT EXECUTE ON FUNCTION ${S}.${fn} TO ${roles[family]};`);
+  for (const family of ["requester", "reviewer", "worker", "dispatcher", "operator"] as const) for (const fn of ROLE_FUNCTIONS[family]) lines.push(`GRANT EXECUTE ON FUNCTION ${S}.${fn} TO ${roles[family]};`);
   lines.push("RESET ROLE;");
   return lines.join("\n");
 }

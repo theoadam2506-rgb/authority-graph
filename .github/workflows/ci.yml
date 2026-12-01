@@ -147,6 +147,10 @@ jobs:
           tests/coordinator/isolation.test.ts
           tests/coordinator/exploits.test.ts
           tests/coordinator/install.test.ts
+          tests/coordinator/isolationFencing.test.ts
+          tests/coordinator/deliveryStates.test.ts
+          tests/coordinator/deadlines.test.ts
+          tests/coordinator/killers.test.ts
           tests/coordinator/policyDifferential.test.ts
           tests/coordinator/policy.test.ts
           tests/coordinator/dispatchSafety.test.ts

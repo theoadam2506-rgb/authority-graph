@@ -47,7 +47,7 @@ export async function coordinatorHarness(label: string, options: { ordinaryMinAp
   const tag = `${label.replace(/[^a-z0-9]/gi, "_").toLowerCase().slice(0, 12)}_${randomBytes(4).toString("hex")}`;
   const schema = `coord_${tag}`;
   const ownerRole = `co_${tag}`;
-  const roles: CoordinatorRoles = { requester: `cq_${tag}`, reviewer: `cv_${tag}`, worker: `cw_${tag}`, dispatcher: `cd_${tag}`, reader: `cr_${tag}` };
+  const roles: CoordinatorRoles = { requester: `cq_${tag}`, reviewer: `cv_${tag}`, worker: `cw_${tag}`, dispatcher: `cd_${tag}`, operator: `cx_${tag}`, reader: `cr_${tag}` };
   const password = randomBytes(8).toString("hex");
   const owner = trackPool(new Pool({ connectionString: TEST_DATABASE_URL, max: 2 }));
   owner.on("error", () => undefined); // an idle connection killed on purpose by a test is not an unhandled error
@@ -64,7 +64,7 @@ export async function coordinatorHarness(label: string, options: { ordinaryMinAp
     // Every test file starts from a schema that the audit accepts. The mutation run switches this off (COORDINATOR_TEST_NO_AUDIT=1) so that a mutant has to be killed by the BEHAVIOUR tests, not by this
     // precondition (which would skip them all and hide which test is doing the work).
     if (process.env.COORDINATOR_TEST_NO_AUDIT !== "1") {
-      const violations = await auditCoordinatorSchema(owner, schema, ownerRole, roles);
+      const violations = await auditCoordinatorSchema(owner, schema, ownerRole, roles, options.ordinaryMinApprovals === undefined ? undefined : { ordinaryMinApprovals: options.ordinaryMinApprovals });
       if (violations.length > 0) throw new Error(`the freshly installed schema fails its own audit:\n - ${violations.join("\n - ")}`);
     }
   } catch (err) {
@@ -74,7 +74,7 @@ export async function coordinatorHarness(label: string, options: { ordinaryMinAp
   const urlFor = (role: string): string => { const u = new URL(TEST_DATABASE_URL); u.username = role; u.password = password; return u.toString(); };
   const all: Pool[] = [];
   const newRolePool = (role: string, max = 2): Pool => { const p = trackPool(new Pool({ connectionString: urlFor(role), max, idleTimeoutMillis: 2_000 })); p.on("error", () => undefined); all.push(p); return p; };
-  const pools: CoordinatorPools = { requester: newRolePool(roles.requester), reviewer: newRolePool(roles.reviewer, TEST_POOL_MAX), worker: newRolePool(roles.worker, TEST_POOL_MAX), dispatcher: newRolePool(roles.dispatcher), reader: newRolePool(roles.reader) };
+  const pools: CoordinatorPools = { requester: newRolePool(roles.requester), reviewer: newRolePool(roles.reviewer, TEST_POOL_MAX), worker: newRolePool(roles.worker, TEST_POOL_MAX), dispatcher: newRolePool(roles.dispatcher), operator: newRolePool(roles.operator), reader: newRolePool(roles.reader) };
   const storeOptions: CoordinatorStoreOptions = { schema };
   return {
     schema, ownerRole, roles, password, owner, pools,
@@ -82,7 +82,7 @@ export async function coordinatorHarness(label: string, options: { ordinaryMinAp
     urlFor, newRolePool,
     newStore(wrap, o = {}) {
       const mk = (family: keyof CoordinatorPools): Pool => { const base = newRolePool(roles[family], family === "reviewer" || family === "worker" ? 2 : 1); return wrap === undefined ? base : wrap(base, family); };
-      return new TestStore({ requester: mk("requester"), reviewer: mk("reviewer"), worker: mk("worker"), dispatcher: mk("dispatcher"), reader: mk("reader") }, { ...storeOptions, ...o });
+      return new TestStore({ requester: mk("requester"), reviewer: mk("reviewer"), worker: mk("worker"), dispatcher: mk("dispatcher"), operator: mk("operator"), reader: mk("reader") }, { ...storeOptions, ...o });
     },
     async forceExpire(runId) {
       const c = await owner.connect();

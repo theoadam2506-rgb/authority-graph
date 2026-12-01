@@ -41,14 +41,15 @@ A refusal, or a revocation by an approver, that arrives AFTER the decision canno
 ## Security model
 
 One dedicated schema (`authority_coordinator` by default), **owned by a dedicated OWNER role** that is `NOLOGIN`, not superuser, and never used by the application (the installer refuses any other kind of
-owner). The application connects with **five distinct roles**; none is the owner, none is `public`, none may be a superuser (the grants refuse it):
+owner). The application connects with **six distinct role families**, each with its own pool; none is the owner, none is `public`, none may be a superuser (the grants refuse it):
 
 | Role family | Can EXECUTE | Can do directly on the tables (SELECT, never the claim token hash) |
 |---|---|---|
 | `requester` | `create_run`, `request_approval` (with the digest of the action), `abort_run` (the requester of the run only) | SELECT |
 | `reviewer`  | `record_decision` | SELECT |
 | `worker`    | `claim_run`, `renew_claim`, `release_claim`, `complete_decision` (with the approved action and an opaque result) | SELECT |
-| `dispatcher`| `outbox_record_attempt`, `outbox_mark_dispatched` | SELECT |
+| `dispatcher`| `outbox_record_attempt`, `outbox_mark_dispatched`, `outbox_cancel`, `outbox_mark_uncertain` | SELECT |
+| `operator`  | `outbox_resolve_uncertain` (audited closure of an UNCERTAIN delivery) | SELECT |
 | `reader`    | nothing | SELECT |
 
 **No role has INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER on any table, no privilege on any sequence, no CREATE in the schema, no membership of any role, nothing stronger than an ACCESS SHARE lock, and no read access to the claim token hash column.** Every mutation is a
@@ -57,13 +58,27 @@ validate identifiers strictly (never normalizing), lock the run row first (one l
 timestamp and every sequence value from the server. The client supplies requests, never facts. `seq` columns are `GENERATED ALWAYS`; creation times are set by triggers; the outbox payload column is never an input. Every type name in a function body is `pg_catalog`-qualified, so a temporary table named like a built-in type (any role may create one: TEMP is a database default) cannot shadow it, and the store runs `DISCARD TEMP` at the start of every call as a second defence.
 Row triggers and CHECK constraints remain as a **second layer** against mistakes on the owner side; `auditCoordinatorSchema` re-derives all of the above from the catalog.
 
-Installation (`installCoordinatorSchema`) runs with an administrative connection, creates the objects as the owner, and stores the schema version, a fingerprint of the exact DDL of this build, and a **fingerprint of the live catalog** (function bodies, constraints, triggers, columns, indexes, the config row).
-**It never trusts a pre-existing schema, and never executes anything that lives in one before checking what it is**: `schema_info` and `config` are read only after the catalog shows they are plain tables owned by the owner with the expected columns (a view or a function planted by someone holding CREATE on the database is reported, not run: this closes a path to code execution as the administrator found by the second review).
-The audit (`auditCoordinatorSchema`, run by the installer on an existing schema and available to operators) reports: the owner of every object, version and both fingerprints, enabled triggers, SECURITY DEFINER and pinned `search_path` of the functions, nothing granted to PUBLIC, and, given the roles, every write privilege, sequence privilege, column privilege on the token hash, CREATE on the schema, role membership, elevated attributes and the exact EXECUTE set of each role (optionally `strictTemp`: no TEMP privilege on the database).
-It is a point-in-time check by an administrator: a superuser can bypass or alter anything, including `schema_info`. There is no migration framework: another version is refused, not "upgraded".
+Installation (`installCoordinatorSchema`) runs with an administrative connection, creates the objects as the owner and stores the schema version. **It stores no fingerprint of itself and believes none**: a schema can write its own.
 
-Timeouts: the roles get server-side defaults (`lock_timeout` 5 s, `statement_timeout` 15 s, `idle_in_transaction_session_timeout` 30 s) and the store sets them per call (a stalled lock wait becomes the retryable `LOCK_TIMEOUT`); the store also enforces a **client-side deadline per call** (default 30 s) because a half-open network connection can swallow the answer to a COMMIT: the connection is then destroyed and the call fails with `CLIENT_TIMEOUT`, or with `COMMIT_UNCERTAIN` if COMMIT had been sent.
-The GUCs are session-settable, so they bound a careless caller, **not a hostile role**: a holder of a role can still keep a run's row lock by sitting in an open transaction (see residual risks).
+### Trust boundary of the installer and the audit
+
+* **Trusted, entirely:** the build (this code and its DDL) and the administrator connection that runs the installer or the audit. A compromise of either cannot be detected from inside the database.
+* **Not trusted, whatever it contains:** the schema being audited.
+* **The reference lives outside the audited schema.** `auditCoordinatorSchema` derives it from the build: the build's own DDL (and, given the roles, its grants and role settings) is installed in a **throwaway schema inside a rolled-back SAVEPOINT**, then described with exactly the same catalog-only queries as the live schema (schema and role names tokenized). The two descriptions must be **identical**: owners, ACLs of every relation and column, columns, constraints, indexes, triggers (with their enabled state), function bodies, owners, `SECURITY DEFINER`, `search_path`, EXECUTE ACLs, sequences, publications, default privileges, role settings. Views, materialized views, rules, row-level-security policies, inheritance, partitions, and any unexpected object are differences by construction. Alternatively the operator may pin a fingerprint computed at release time by `referenceFingerprint` (for the PostgreSQL major version in use) and avoid creating a scratch schema.
+* **Nothing from the audited schema is executed before it matches.** The description reads only `pg_catalog`. Only after a match are two plain tables, now verified (owner-owned, no policy, no rule, no view), read for the schema version and the ordinary minimum. A view or function planted by someone holding CREATE on the database is reported, never run as the administrator.
+* **Roles are checked absolutely, not against a reference** (a reference derived from the live roles could not judge their own attributes): the owner is `NOLOGIN`, not superuser, without elevated attributes, a member of nobody, and **nobody is a member of it** (membership with SET or ADMIN rights is the key to the schema); the application roles are plain, members of nobody, and cannot CREATE in the database.
+* **Out of scope (an administrator's responsibility):** event triggers, extensions, other schemas, `pg_hba.conf`, anything a superuser does after the audit, and the `TEMP` privilege that PostgreSQL grants to PUBLIC by default (reported only with `strictTemp`). A superuser can bypass all of it. The audit is a point-in-time check; there is no migration framework (another version is refused).
+* A derived reference needs a connection allowed to create a schema owned by the owner role; without that right the audit says so and refuses to conclude (pin a fingerprint instead). The reference proves the schema is the one THIS BUILD would create; it does not prove that the build is the one that was reviewed.
+
+Timeouts and deadlines: the roles get server-side defaults (`lock_timeout` 5 s, `statement_timeout` 15 s, `idle_in_transaction_session_timeout` 30 s) and the store sets them per call (a stalled lock wait becomes the retryable `LOCK_TIMEOUT`). The store also enforces **one client-side deadline per call** (default 30 s) that covers **connection acquisition, every statement (reads included), COMMIT and the ROLLBACK**. Three outcomes are told apart:
+* a **definite SQL answer** (a `DatabaseError`: the server said it) is a typed domain error, or a generic one;
+* a **local expiry before COMMIT** is `CLIENT_TIMEOUT`: nothing was committed (the connection is destroyed, so the server rolls back); for a read the answer is simply unknown;
+* a **local expiry or a transport failure after COMMIT was sent** is `COMMIT_UNCERTAIN`: the write may or may not be durable; every write is retry-safe and converges.
+A client whose state is unknown is never returned to the pool, a connection that arrives after the deadline is destroyed, a rollback that hangs destroys the client while the ORIGINAL answer is still what the caller gets, and no timer or listener is left behind. The GUCs are session-settable, so they bound a careless caller, **not a hostile role**: a holder of a role can still keep a run's row lock by sitting in an open transaction (see residual risks).
+
+### Isolation level
+
+The functions' guarantees (the run row lock serializes claim operations, a claim read is current) assume **READ COMMITTED**. Under REPEATABLE READ or SERIALIZABLE a transaction opened before another session's release or takeover could still read the old claim and decide with it. Every API function therefore refuses any other level (`ISOLATION_LEVEL`) as its first statement, `complete_decision` re-reads and locks the current claim, and the store opens READ COMMITTED explicitly (also on a pool whose default is REPEATABLE READ). SERIALIZABLE was examined and not adopted: the functions already serialize on the run row, and serialization failures (40001) would add retry cases without protecting an invariant that the row lock does not. A caller that wants another level gets an error, not a weaker guarantee.
 
 ## State machine
 
@@ -103,7 +118,19 @@ Transitions are enforced in the function (read under `FOR UPDATE`, written condi
 
 `complete_decision` and the refusal paths write the outbox row **in the same transaction** as the state change; a deferred constraint trigger re-checks at COMMIT that a run is DECIDED/REJECTED if and only if its decision event exists, and that a late-refusal event only exists for a DECIDED run.
 The event id is deterministic (`coordinator:v1:<runId>:<KIND>`; late events `…:RUN_LATE_REFUSAL:<decisionId>` and `…:RUN_LATE_REVOCATION:<decisionId>`) and **the payload is built by the database** from the run's own records plus `result`: for a decision it carries the run id, the approvers (snapshot), the action digest, the requester, the fencing epoch and the opaque result. A replay finds the same row; another `result` or action is `PAYLOAD_MISMATCH` / `ACTION_MISMATCH`. `result` is strict JSON (no BigInt, NaN, undefined inside a structure, cycles, class instances, NUL or lone surrogates; at most 32 KB compact, 64 KB as stored).
-A run has at most one decision event. Delivery bookkeeping (`attempts`, `DISPATCHED`) is the only part of an event that may change, only through the dispatcher role's functions, one attempt at a time, and an event is dispatched only after at least one attempt.
+A run has at most one decision event. Only the delivery bookkeeping of an event may change, only through the dispatcher and operator functions.
+
+### Delivery states (what can be claimed about an event)
+
+| State | Meaning | Leaves to |
+|---|---|---|
+| `PENDING` | not delivered as far as the database knows (possibly attempted) | `DISPATCHED`, `CANCELLED` (only with **zero** attempts), `UNCERTAIN` |
+| `DISPATCHED` | delivery confirmed | final |
+| `CANCELLED` | withdrawn **before any attempt**, so provably never delivered | final |
+| `UNCERTAIN` | attempted, outcome unknown | `DISPATCHED` (confirmed), `RESOLVED_NOT_DELIVERED` (operator, audited) |
+| `RESOLVED_NOT_DELIVERED` | an operator closed an UNCERTAIN delivery as not delivered, with evidence | final |
+
+**An uncertain delivery can never become `CANCELLED` or `PENDING`, and no transition turns it into a guaranteed non-delivery on its own.** Closing it is an explicit administrative act by the `operator` role (`outbox_resolve_uncertain`: resolution `DELIVERED` or `NOT_DELIVERED`, an actor and 10 to 2000 characters of evidence). It rewrites nothing: every status change is appended to the append-only `outbox_history` (who, when, from, to, attempts at that time, note), so the UNCERTAIN period stays visible. The database records that an operator **asserted** non-delivery; it cannot verify it. An attempt on an UNCERTAIN event is refused (`UNCERTAIN_EVENT`); a confirmation of delivery is never refused because of a late signal (a delivered effect is a fact; hiding it would invite a second delivery).
 
 ### What an outbox event is, and what a dispatcher must verify
 
@@ -118,15 +145,19 @@ is opaque JSON supplied by whoever held the claim. `RUN_APPROVED_DECIDED` means 
 7. note that a revoke-then-re-approve cycle keeps the same claim and epoch (the claim is not invalidated, only made unusable while the run is not APPROVED): a worker told to stop by a failed renewal can resume after re-approval.
 Nothing in this PR performs, schedules or authorizes an effect: the module itself calls no network, process or file API (its only I/O is through the database pools its caller hands it).
 
-## Tests (PostgreSQL 16; all in the `PostgreSQL 16` CI job; guard floor 154 → 327)
+## Tests (PostgreSQL 16; all in the `PostgreSQL 16` CI job; guard floor 154 → 393)
 
 | File (tests) | What it pins |
 |---|---|
 | `policy.test.ts` (9, no DB) | the reference policy as an exhaustive pure table |
 | `policyDifferential.test.ts` (2) | SQL `record_decision` == reference model over 750 seeded random steps (every disposition, state, version, approver set, event incl. late events) and at the approver bound |
 | `dispatchSafety.test.ts` (19) | between the decision and the effect: the latch, the gate, the refused attempt, the effect that cannot be called back (`KNOWN LIMIT`), saturation of the 100-refusal and 1000-row budgets (sequential and 150 concurrent refusals), transactionality of the latch, hostile role holders (impersonation of approvers, of the requester separation, forged refusals, worker imposters) and the honesty of the docs |
-| `exploits.test.ts` (18) | **the exploits reported against the first draft**: each is replayed against the draft's own schema (kept as a control fixture: it SUCCEEDS there) and against this schema as each of the five roles (REFUSED); then the function API under attack: role-family matrix, internal helpers, escalation attempts, shadowing/search_path, temporary tables named like types, injection strings, abusive arguments, pass-the-hash, the `KNOWN LIMIT` |
-| `install.test.ts` (29) | dedicated owner, distinct roles, audit, 17 kinds of tampering, catalog-fingerprint tampering (function body, CHECK, UNIQUE, index, config, default), role hardening, strict TEMP in a scratch database, a hostile pre-existing schema that must not run code as the administrator, pre-existing schemas never adopted, policy minimum |
+| `exploits.test.ts` (18) | **the exploits reported against the first draft**: each is replayed against the draft's own schema (kept as a control fixture: it SUCCEEDS there) and against this schema as each of the six roles (REFUSED); then the function API under attack: role-family matrix, internal helpers, escalation attempts, shadowing/search_path, temporary tables named like types, injection strings, abusive arguments, pass-the-hash, the `KNOWN LIMIT` |
+| `install.test.ts` (58) | dedicated owner, distinct roles, the derived reference (clean install matches; each kind of tampering is a difference: function body, CHECK, UNIQUE, index, trigger disabled or replaced, column ACL, default privilege, role setting, view/rule/policy/inheritance/extra object), the escalation PoCs of the review (owner membership with and without admin rights, a trapped catalog whose `schema_info` is a view, a planted function), pinned fingerprints, strict TEMP, pre-existing schemas never adopted without matching, policy minimum |
+| `isolationFencing.test.ts` (6) | REPEATABLE READ and SERIALIZABLE transactions opened before a lease takeover: a stale worker never decides |
+| `deliveryStates.test.ts` (9) | the delivery state machine, UNCERTAIN never CANCELLED or PENDING, operator closure with evidence, append-only history, privileges of the dispatcher and operator roles |
+| `deadlines.test.ts` (6) | a TCP proxy that swallows server answers: local expiry before COMMIT, COMMIT without answer, exhausted pool, a hanging ROLLBACK, bounded reads, no leaked connection, timer or open transaction |
+| `killers.test.ts` (16) | behaviours that surviving mutants showed to be unpinned: attempt and signal ordering under uncommitted locks (both directions), the three budget classes, saturation asymmetry, decision-id reuse, raw SQL input checks, client input checks, strict JSON read-once, replay after a late signal |
 | `schemaGuards.test.ts` (16) | the second layer (triggers, constraints) with raw SQL as the administrator |
 | `transitions.test.ts` (30) | policy end to end, B2/B3/B4 (incl. exact bounds 1000/100 and late events), action binding, forbidden transitions, version control, idempotency, strict identifiers and strict JSON, error messages |
 | `fencing.test.ts` (13) | epochs, stale workers, expired/released claims, shared worker ids, never-shorten renewals, 12 concurrent claimers, renewal-vs-takeover races |
@@ -135,12 +166,15 @@ Nothing in this PR performs, schedules or authorizes an effect: the module itsel
 | `processes.test.ts` (7) | real OS processes: racing claimers, `SIGKILL` holding a lease, `SIGSTOP`/`SIGCONT` zombie fenced out, shared worker id, `SIGKILL` mid-transaction (blocked state read from the server, not guessed), a stuck lock turned into `LOCK_TIMEOUT`, 7 racing deciders |
 | `isolation.test.ts` (3) | explicit READ COMMITTED on a REPEATABLE READ pool; module boundary |
 
-Mutations (`scripts/coordinator-mutation-check.sh`, a CI step): 112 mutants over the store, the reference policy, the SQL functions, the SQL structure, the grants, the installer and the audit; every one must be killed. The run disables the harness's own audit precondition
-(`COORDINATOR_TEST_NO_AUDIT=1`) so that a mutant is killed by a behaviour test, not hidden behind a setup failure. The test harness also cleans up its schema and roles when setup fails. Every test pool is capped at the connection budget (`docs/v1/PG_CONNECTION_BUDGET.md`).
+Mutations (`scripts/coordinator-mutation-check.sh`, a CI step): 137 mutants over the store, the reference policy, the SQL functions, the SQL structure, the delivery state machine, the grants, the installer and the audit; every one must be killed. Equivalent mutants, if any, are listed in the PR with a justification, not hidden in the script. The run disables the harness's own audit precondition (`COORDINATOR_TEST_NO_AUDIT=1`) so that a mutant is killed by a behaviour test, not hidden behind a setup failure. Every test pool is capped at the connection budget (`docs/v1/PG_CONNECTION_BUDGET.md`).
 Timing: expiry is forced by the administrator wherever a test is about what happens after it, blocked states are read from `pg_stat_activity`, and the few tests that straddle the real expiry assert invariants only (they pass vacuously on a very slow machine rather than flake).
 
 ## Known limits and residual risks
 
+* **Fencing, precisely**: it protects database writes. It does not stop a worker that already left the database with a stale epoch; it does not stop a restore from bringing an old epoch back.
+* **Late refusals and revocations**: durable, never lost, never undoing anything. They raise a latch that blocks the NEXT attempt, not an effect already running. The latch counters are not an idempotency-keyed log: a retry of a signal whose answer was `NOT_RECORDED:*` counts twice. A holder of the reviewer role can permanently latch a DECIDED run by sending a refusal (a denial of service on that run, never an authorization). A restore from backup erases latch counters raised after the backup.
+* **Replicas**: the reader role on a streaming replica can read a state older than the primary's; a dispatcher must read the gate on the primary.
+* **Operator closure is an assertion**: `RESOLVED_NOT_DELIVERED` records who said the delivery did not happen, with their evidence. It is only as good as the operator's check against the provider.
 * **Identity**: see the first section. No authentication, no authorization of who may approve what, no separation between two people who share a role's credentials.
 * **Role credentials are bearer credentials**: whoever holds the reviewer role can assert any reviewer id; whoever holds the requester role can create runs (squatting run ids, unbounded count) and choose the sensitivity and the action digest of a run it requested; whoever holds the worker role and a claim token can decide with a result of its choice (the approved action is bound, the result is not).
 * **A hostile holder of a role can still**: hold a run's row lock by calling a function inside a transaction that it never commits (it can raise its own `idle_in_transaction_session_timeout`); flood a run with decisions up to the bounds (bounded, explicit `DECISION_LIMIT`); mark nothing it should not (`dispatcher` can only dispatch events that have an attempt, but it can lie that a delivery happened: delivery truth is the dispatcher's, not the database's).
@@ -149,6 +183,6 @@ Timing: expiry is forced by the administrator wherever a test is about what happ
 * One run = one row lock: not designed for hot single-run contention beyond a handful of reviewers/workers per run (tested at 12–20 concurrent callers, 7 processes).
 * `release_claim` retried after a committed release and a re-claim by someone else answers `STALE_FENCING` ("you hold nothing"): truthful, and harmless.
 * `outbox_record_attempt` is a counter, at-least-once by nature (a retry after a lost acknowledgement counts twice).
-* The audit and the installer run as an administrator; a superuser can bypass any of this (`session_replication_role`, ownership), including rewriting `schema_info`. The design assumes the application never holds such a role. `TEMP` is granted to PUBLIC by PostgreSQL on every database: the functions are immune to temporary-table shadowing, but operators who want roles unable to create temporary objects must `REVOKE TEMP ON DATABASE … FROM PUBLIC` (this affects every user of the database) and can verify it with the strict audit.
+* The audit and the installer run as an administrator; a superuser can bypass any of this (`session_replication_role`, ownership). The design assumes the application never holds such a role. `TEMP` is granted to PUBLIC by PostgreSQL on every database: the functions are immune to temporary-table shadowing, but operators who want roles unable to create temporary objects must `REVOKE TEMP ON DATABASE … FROM PUBLIC` (this affects every user of the database) and can verify it with the strict audit.
 * A restore from backup can bring back older state and epochs; the outbox consumer (later PR) must treat `event_id` as the idempotency key and re-verify before acting.
 * The database clock is trusted for leases. Error messages are generic (no identifier of another party); the raw database error is kept in `cause` and must not be forwarded to a client.

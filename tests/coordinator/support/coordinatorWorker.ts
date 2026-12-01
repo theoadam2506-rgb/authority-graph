@@ -14,7 +14,7 @@ import { CoordinatorError, CoordinatorStore, newClaimToken } from "../../../src/
 const [mode, schema, runId, workerId, arg, tokenArg] = process.argv.slice(2) as [string, string, string, string, string | undefined, string | undefined];
 const worker = new Pool({ connectionString: process.env.WORKER_URL, max: 2 });
 const reviewer = new Pool({ connectionString: process.env.REVIEWER_URL, max: 2 });
-const store = new CoordinatorStore({ requester: worker, reviewer, worker, dispatcher: worker, reader: worker }, { schema });
+const store = new CoordinatorStore({ requester: worker, reviewer, worker, dispatcher: worker, operator: worker, reader: worker }, { schema });
 const claimToken = tokenArg ?? newClaimToken();
 await Promise.all([worker.query("SELECT 1"), reviewer.query("SELECT 1")]);
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();

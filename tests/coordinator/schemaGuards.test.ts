@@ -143,7 +143,7 @@ d("structural guards (raw SQL as the administrator)", () => {
     expect(await refused(`UPDATE ${S()}.outbox SET status = 'DISPATCHED', dispatched_at = now() WHERE run_id = $1`, [id])).toMatch(/after at least one attempt/);
     await h.owner.query(`UPDATE ${S()}.outbox SET attempts = 1 WHERE run_id = $1`, [id]);
     await h.owner.query(`UPDATE ${S()}.outbox SET status = 'DISPATCHED', dispatched_at = now() WHERE run_id = $1`, [id]);
-    expect(await refused(`UPDATE ${S()}.outbox SET status = 'PENDING', dispatched_at = NULL WHERE run_id = $1`, [id])).toMatch(/violates check|stays dispatched/);
+    expect(await refused(`UPDATE ${S()}.outbox SET status = 'PENDING', dispatched_at = NULL WHERE run_id = $1`, [id])).toMatch(/illegal delivery transition/);
   });
 
   it("run and outbox are paired AT COMMIT: a decided/rejected run without its event, an event for a run that is not decided, and a late refusal for a run that is not DECIDED all fail the transaction", async () => {
@@ -166,7 +166,7 @@ d("structural guards (raw SQL as the administrator)", () => {
   });
 
   it("TRUNCATE is refused on every table, even for the administrator; config and schema_info are frozen", async () => {
-    for (const t of ["runs", "decisions", "claims", "outbox"]) expect(await refused(`TRUNCATE ${S()}.${t} CASCADE`)).toMatch(/TRUNCATE .* forbidden/);
+    for (const t of ["runs", "decisions", "claims", "outbox"]) expect(await refused(`TRUNCATE ${S()}.${t} CASCADE`), `${t} itself (not only a table reached through CASCADE) refuses TRUNCATE`).toMatch(new RegExp(`TRUNCATE on \\S+\\.${t} is forbidden`));
     expect(await refused(`UPDATE ${S()}.config SET ordinary_min = 2`)).toMatch(/UPDATE .* forbidden/);
     expect(await refused(`UPDATE ${S()}.schema_info SET version = 99`)).toMatch(/UPDATE .* forbidden/);
   });

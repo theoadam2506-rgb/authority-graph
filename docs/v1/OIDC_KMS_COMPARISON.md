@@ -42,16 +42,18 @@ so that a valid ciphertext cannot be replayed into another run. Requirements:
 
 ## 2. OIDC candidates
 
+> **Every cell of the two candidate tables below is UNVERIFIED** unless it carries a link. A cell saying "to verify" is a question for the spike, not an answer. The previous revision of this table stated features, licences and judgements ("weakest fit", rotation schedules, payload limits) as facts without a source; those statements were removed rather than kept with a warning sign.
+
 | Candidate | Model / licence | Fit for A1–A8 | Notes |
 |---|---|---|---|
-| **Keycloak** | self-hosted, open source (Apache-2.0) | A1–A6 all available (step-up authentication, `acr`/`amr`, `max_age`, groups/roles) | you operate it (HA, upgrades, DB); strongest control and no per-user fee; a team must own it |
-| **Ory (Hydra + Kratos)** | self-hosted or managed, open source core | OIDC certified server (Hydra); authentication UX is yours (Kratos or your own) | flexible and API-first; more assembly than Keycloak |
-| **Zitadel** | self-hosted or managed, open source core ⚠ licence terms of recent versions | OIDC, MFA, multi-tenant | younger project; check step-up (`acr`) behaviour ⚠ |
-| **Authentik / Dex** | self-hosted | Authentik: full IdP; Dex: federation proxy only (no MFA of its own) | Dex cannot satisfy A2/A3 alone |
-| **Microsoft Entra ID** | managed, enterprise suite | Conditional Access can enforce MFA / fresh sign-in; `acr`-style authentication context ⚠ exact claim names | natural if the organization is already on Microsoft 365 |
-| **Google Cloud Identity / Workspace** | managed | OIDC with Google Sign-In; step-up and `max_age` support ⚠ | natural if on Google Workspace; less control over `acr` |
-| **Okta / Auth0** | managed commercial | `acr_values` step-up, MFA policies, `max_age`, groups | mature; per-user/MAU pricing ⚠ |
-| **AWS Cognito** | managed | OIDC, MFA; custom claim/step-up needs extra work ⚠ | the weakest fit for A2/A3 in our reading ⚠ verify |
+| **Keycloak** | self-hosted, open source (licence: to verify) | to verify against its documentation (step-up, `acr`/`amr`, `max_age`, groups) | you would operate it; a team must own it |
+| **Ory (Hydra + Kratos)** | self-hosted or managed | to verify (certification, authentication UX, step-up) | to verify |
+| **Zitadel** | self-hosted or managed | to verify (licence terms, MFA, step-up) | to verify |
+| **Authentik / Dex** | self-hosted | to verify (Dex is described as a federation connector; whether it can enforce A2/A3 alone is to verify) | to verify |
+| **Microsoft Entra ID** | managed | to verify (Conditional Access, authentication context, claim names) | relevant only if the organization already uses it |
+| **Google Cloud Identity / Workspace** | managed | to verify (step-up, `max_age`, `acr`) | relevant only if the organization already uses it |
+| **Okta / Auth0** | managed commercial | to verify (step-up, MFA policies, `max_age`, groups) | pricing to verify |
+| **AWS Cognito** | managed | to verify (step-up, `max_age`, custom claims) | no judgement is made here |
 
 Selection criteria, in the order we would apply them: (1) can the IdP *enforce* A2+A3 for a given client (not just report an `amr`)? (2) is the organization already
 on one of them (the approvers' accounts exist, offboarding is already wired)? (3) can the coordinator run with only the public discovery + JWKS endpoints
@@ -60,18 +62,19 @@ depend on is `verify(assertion, expected) → VerifiedReviewer`, with a `HOST_AS
 
 ## 3. KMS candidates
 
+> **Every cell is UNVERIFIED** unless it carries a link (see the verification status above). No ranking or recommendation is implied.
+
 | Candidate | Model | AAD / context (K2) | Rotation (K3) | Notes |
 |---|---|---|---|---|
-| **AWS KMS** | managed; customer-managed keys | `EncryptionContext` — authenticated, enforced on decrypt, logged in CloudTrail | automatic annual rotation for symmetric keys; key id embedded in the ciphertext | direct `Encrypt` is for small payloads (4 KB ⚠ verify) → use `GenerateDataKey` (envelope) for snapshots |
-| **Google Cloud KMS** | managed | `additionalAuthenticatedData` on encrypt/decrypt | key versions, scheduled rotation | direct encrypt payload limit ⚠ verify (tens of KB) → envelope |
+| **AWS KMS** | managed | to verify (encryption context on decrypt, audit logging) | to verify | payload limits of direct encryption to verify; envelope encryption is the usual construction |
+| **Google Cloud KMS** | managed | to verify (additional authenticated data) | to verify | payload limits to verify |
 | **Azure Key Vault Managed HSM** | managed HSM | AES-GCM available on Managed HSM symmetric keys ([docs](https://learn.microsoft.com/en-us/azure/key-vault/managed-hsm/about-keys-details)); ⚠ check the encrypt API's AAD parameter | key versions | **standard Key Vault has no symmetric keys** (RSA/EC only): wrapping a data key with RSA is possible but is a different construction; Managed HSM costs more ⚠ |
-| **HashiCorp Vault — Transit** | self-hosted or managed (HCP) | `context` / associated data support ⚠ verify per algorithm | key versions with `min_decryption_version` | Vault's licence changed to BSL 1.1 in 2023 ([source](https://www.hashicorp.com/en/blog/hashicorp-adopts-business-source-license)); a legal review is needed if self-hosting |
-| **OpenBao — Transit** | self-hosted, open source fork of Vault from the last MPL-2.0 line ([source](https://thenewstack.io/meet-openbao-an-open-source-fork-of-hashicorp-vault/)) | API-compatible with Vault's Transit for most uses ⚠ verify | as Vault | you operate it (seal/unseal, HA, backups) |
-| **In-process key (age / libsodium)** | no KMS | AAD supported by the primitive | manual | **not acceptable for production**: the key sits next to the data. Allowed only in tests |
+| **HashiCorp Vault — Transit** | self-hosted or managed (HCP) | to verify per algorithm | to verify | Vault's licence changed to BSL 1.1 in 2023 ([source](https://www.hashicorp.com/en/blog/hashicorp-adopts-business-source-license)); a legal review is needed if self-hosting |
+| **OpenBao — Transit** | self-hosted, open source fork of Vault from the last MPL-2.0 line ([source](https://thenewstack.io/meet-openbao-an-open-source-fork-of-hashicorp-vault/)) | to verify (compatibility with Vault's Transit is NOT established here) | to verify | you would operate it |
+| **In-process key (age / libsodium)** | no KMS | depends on the primitive | manual | would not separate the key from the data: proposed for tests only |
 
 Selection criteria: (1) K2 enforced on decrypt — non-negotiable; (2) the cloud the coordinator already runs in (latency and IAM integration); (3) separation K4 expressible in the
-KMS's own policy language; (4) the operational burden (managed vs self-hosted); (5) cost per operation at the expected snapshot rate ⚠ (measure the rate first: one snapshot per
-run decision, not per event).
+KMS's own policy language; (4) the operational burden (managed vs self-hosted); (5) cost per operation at the expected snapshot rate (to be measured first).
 
 ## 4. What the interfaces will look like (a later PR; not implemented here)
 

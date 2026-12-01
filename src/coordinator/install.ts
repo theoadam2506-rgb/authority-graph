@@ -1,9 +1,23 @@
-import { createHash } from "node:crypto";
-import type { Pool, PoolClient } from "pg";
-import {
-  COORDINATOR_SCHEMA_VERSION, ROLE_FUNCTIONS, assertIdentifier, coordinatorDdlFingerprint, coordinatorGrantsSql, coordinatorSchemaSql,
-  type CoordinatorInstallOptions, type CoordinatorRoles,
-} from "./ddl.js";
+import { createHash, randomBytes } from "node:crypto";
+import { escapeIdentifier, type Pool, type PoolClient } from "pg";
+import { COORDINATOR_SCHEMA_VERSION, assertIdentifier, coordinatorGrantsSql, coordinatorSchemaSql, type CoordinatorInstallOptions, type CoordinatorRoles } from "./ddl.js";
+
+/**
+ * TRUST BOUNDARY of the installer and the audit (what is trusted, what is checked, what is out of scope):
+ *
+ *  - TRUSTED, fully: the BUILD (this code and its DDL) and the CONNECTION that runs the installer/audit (an administrator: a superuser, or a role that can create a schema owned by the owner role). A compromise
+ *    of either is outside what any check in the database can detect.
+ *  - NOT TRUSTED, whatever it contains: the schema being audited. NOTHING stored in it is believed (no stored fingerprint: a schema can write its own). The reference the live catalog is compared to is
+ *    DERIVED BY THE BUILD, outside the audited schema: the build's own DDL (and grants) installed in a throwaway schema of the same server inside a transaction that is rolled back, then described exactly the
+ *    way the live schema is. The two descriptions must be IDENTICAL (or the operator may pin a fingerprint computed by `referenceFingerprint` at release time for the PostgreSQL major version in use).
+ *  - The comparison reads only the system catalogs (pg_catalog functions); it NEVER evaluates anything that lives in the audited schema (no view, function, policy or rule of it is ever executed) before the
+ *    live description has matched the reference. Only afterwards are two plain, now-verified tables read (the schema version and the ordinary minimum).
+ *  - THE OWNER ROLE is the key to the schema: whoever can SET ROLE to it (a member, directly or through admin rights) can rewrite everything. The audit therefore requires that NO role is a member of it (and
+ *    that it is a member of none), and that it is NOLOGIN, not superuser, without elevated attributes. The installing administrator is not "a member": it acts as a superuser or through its own rights.
+ *  - THE APPLICATION ROLES (requester, reviewer, worker, dispatcher, operator, reader) are confined and fully described by the reference: owners, ACLs of every object and column, role settings, memberships.
+ *  - OUT OF SCOPE (an administrator's responsibility, listed in COORDINATOR_STORAGE.md): event triggers, extensions, other schemas, publications of other tables, the content of `pg_hba.conf`, the TEMP privilege
+ *    granted to PUBLIC by default (reported only with `strictTemp`), anything a superuser does after the audit.
+ */
 
 export class CoordinatorInstallError extends Error {
   constructor(message: string, readonly violations: readonly string[] = []) {
@@ -12,12 +26,13 @@ export class CoordinatorInstallError extends Error {
   }
 }
 
-const EXPECTED_TABLES = ["schema_info", "config", "runs", "decisions", "claims", "outbox"];
-const EXPECTED_TRIGGERS = [
-  "runs_guard", "runs_no_delete", "runs_no_truncate", "decisions_guard", "decisions_append_only", "decisions_no_truncate", "claims_guard", "claims_no_delete", "claims_no_truncate",
-  "outbox_guard", "outbox_no_delete", "outbox_no_truncate", "config_frozen", "schema_info_frozen", "runs_outbox_pairing", "outbox_run_pairing",
-];
-const API_FUNCTIONS = Object.values(ROLE_FUNCTIONS).flat().map((f) => f.slice(0, f.indexOf("(")));
+const SCHEMA_TOKEN = "§schema";
+export interface AuditOptions extends Omit<CoordinatorInstallOptions, "schema" | "owner"> {
+  /** Also report the TEMP privilege (on the database) of the application roles. PUBLIC holds it by default: revoke it from PUBLIC where the cluster allows. */
+  readonly strictTemp?: boolean;
+  /** A fingerprint computed by `referenceFingerprint` for this build, these options and this PostgreSQL major version: compared INSTEAD of deriving a throwaway reference (needs no privilege to create a schema). */
+  readonly expectedFingerprint?: string;
+}
 
 async function assertOwnerRole(client: PoolClient, owner: string): Promise<void> {
   const r = await client.query<{ rolsuper: boolean; rolcanlogin: boolean; rolcreaterole: boolean; rolcreatedb: boolean; rolreplication: boolean; rolbypassrls: boolean }>(
@@ -29,9 +44,8 @@ async function assertOwnerRole(client: PoolClient, owner: string): Promise<void>
 }
 
 /**
- * Creates the coordinator schema, owned by the dedicated OWNER role (run with an administrative connection, never the application's). If the schema already exists it is NOT
- * trusted: it is audited (owner, version, fingerprint, privileges, triggers, function settings) and the install fails with the list of violations. Roles are created by the
- * operator; `grantCoordinatorRoles` only grants.
+ * Creates the coordinator schema, owned by the dedicated OWNER role (run with an administrative connection, never the application's). If the schema already exists it is NOT adopted: its catalog is compared to
+ * the reference derived by this build (structure; the grants are checked later by `auditCoordinatorSchema` with the roles) and the install fails with the list of differences.
  */
 export async function installCoordinatorSchema(pool: Pool, options: CoordinatorInstallOptions): Promise<{ created: boolean }> {
   const schema = assertIdentifier(options.schema, "schema name");
@@ -40,20 +54,18 @@ export async function installCoordinatorSchema(pool: Pool, options: CoordinatorI
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`authority_coordinator_install:${schema}`]);
+    await client.query("SET LOCAL search_path = pg_catalog");
     await assertOwnerRole(client, owner);
     const exists = await client.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema]);
     if (exists.rowCount === 0) {
       await client.query(coordinatorSchemaSql(options));
-      await client.query("SET LOCAL search_path = pg_catalog");
-      const catalog = await catalogFingerprint(client, schema);
       await client.query(`SET LOCAL ROLE ${owner}`);
-      await client.query(`INSERT INTO ${schema}.schema_info (version, ddl_sha256, catalog_sha256) VALUES ($1, $2, $3)`, [COORDINATOR_SCHEMA_VERSION, coordinatorDdlFingerprint(options), catalog]);
+      await client.query(`INSERT INTO ${schema}.schema_info (version) VALUES ($1)`, [COORDINATOR_SCHEMA_VERSION]);
       await client.query("RESET ROLE");
       await client.query("COMMIT");
       return { created: true };
     }
-    await client.query("SET LOCAL search_path = pg_catalog");
-    const violations = await auditWith(client, schema, owner, undefined, options, false);
+    const violations = await auditWith(client, schema, owner, undefined, options);
     await client.query("ROLLBACK");
     if (violations.length > 0) throw new CoordinatorInstallError(`coordinator schema "${schema}" already exists and is not what this build installs`, violations);
     return { created: false };
@@ -65,7 +77,7 @@ export async function installCoordinatorSchema(pool: Pool, options: CoordinatorI
   }
 }
 
-/** Grants the five application roles (distinct from each other and from the owner). Idempotent. */
+/** Grants the six application roles (distinct from each other and from the owner). Idempotent. */
 export async function grantCoordinatorRoles(pool: Pool, schema: string, owner: string, roles: CoordinatorRoles): Promise<void> {
   coordinatorGrantsSql(schema, owner, roles); // validates every name and the distinctness BEFORE touching the database
   const client = await pool.connect();
@@ -87,21 +99,16 @@ export async function grantCoordinatorRoles(pool: Pool, schema: string, owner: s
 }
 
 /**
- * Read-only audit of an installed schema. Returns the list of violations (empty = what this build installs, with the roles confined to their families). It checks: the schema and every table,
- * sequence and function belong to the owner; the version, the DDL fingerprint of this build and a CATALOG fingerprint recomputed now (function bodies, constraints, triggers, columns, indexes, the
- * config row: a function replaced, a CHECK dropped or an index removed after installation changes it); every trigger exists and is enabled; the API functions are SECURITY DEFINER with a pinned
- * empty search_path; nothing is granted to PUBLIC; and, when `roles` is given, no role has any write privilege on any table or any sequence, none can read the claim token hash, none can CREATE in
- * the schema, none is a member of any role, and each can EXECUTE exactly the functions of its family. With `strictTemp`, no role may hold the TEMP privilege on the database (PUBLIC has it by
- * default: revoke it from PUBLIC where the cluster allows).
- * The audit NEVER executes anything that lives in the audited schema before it has checked that it is what this build created (a plain table owned by the owner): a pre-existing schema may be hostile.
+ * Read-only audit of an installed schema against the reference derived by this build (see the trust boundary above). Returns the list of violations: every difference between the live catalog and the
+ * reference (an object that should not exist, one that is missing, one that differs: owner, ACL, column ACL, function body and settings, trigger, constraint, index, rule, policy, row-level security flag,
+ * inheritance, publication, default privilege, type, view, sequence), plus the roles' attributes, memberships, per-role GUC settings and database privileges. Empty = exactly what this build installs.
  */
-export async function auditCoordinatorSchema(pool: Pool, schema: string, owner: string, roles?: CoordinatorRoles, options?: Omit<CoordinatorInstallOptions, "schema" | "owner"> & { strictTemp?: boolean }): Promise<string[]> {
+export async function auditCoordinatorSchema(pool: Pool, schema: string, owner: string, roles?: CoordinatorRoles, options?: AuditOptions): Promise<string[]> {
   const client = await pool.connect();
   try {
-    await client.query("BEGIN READ ONLY");
+    await client.query("BEGIN");
     await client.query("SET LOCAL search_path = pg_catalog");
-    const { strictTemp, ...rest } = options ?? {};
-    const violations = await auditWith(client, assertIdentifier(schema, "schema name"), assertIdentifier(owner, "owner role"), roles, options === undefined ? undefined : { schema, owner, ...rest }, strictTemp === true);
+    const violations = await auditWith(client, assertIdentifier(schema, "schema name"), assertIdentifier(owner, "owner role"), roles, options);
     await client.query("ROLLBACK");
     return violations;
   } catch (err) {
@@ -112,104 +119,167 @@ export async function auditCoordinatorSchema(pool: Pool, schema: string, owner: 
   }
 }
 
-/** sha-256 of the live catalog description of the schema (see auditCoordinatorSchema). The config row is read only when the table is the plain owner-owned table this build created. */
-async function catalogFingerprint(client: PoolClient, schema: string): Promise<string> {
-  const rows = await client.query<{ k: string; v: string }>(
-    `SELECT x.k, x.v FROM (
-       SELECT 'fn:' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS k, pg_get_functiondef(p.oid) AS v FROM pg_proc p WHERE p.pronamespace = $1::regnamespace
-       UNION ALL SELECT 'con:' || c.conrelid::regclass::text || ':' || c.conname, pg_get_constraintdef(c.oid) FROM pg_constraint c WHERE c.connamespace = $1::regnamespace
-       UNION ALL SELECT 'trg:' || t.tgrelid::regclass::text || ':' || t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal
-       UNION ALL SELECT 'col:' || a.attrelid::regclass::text || ':' || a.attname, format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':' || coalesce(pg_get_expr(d.adbin, d.adrelid), '') || ':' || a.attidentity::text
-         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-         WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
-       UNION ALL SELECT 'idx:' || i.indexname, i.indexdef FROM pg_indexes i WHERE i.schemaname = $2
-     ) x ORDER BY x.k`, [schema, schema]);
-  const config = await client.query<{ ordinary_min: number }>(`SELECT ordinary_min FROM ${schema}.config`);
-  const text = [...rows.rows.map((r) => `${r.k}=${r.v}`), `cfg=${config.rows.map((r) => r.ordinary_min).join(",")}`].join("\n");
-  return createHash("sha256").update(text, "utf8").digest("hex");
+/** The fingerprint of the reference this build derives (hex sha-256 of the sorted description lines), for an operator who wants to PIN it per release and PostgreSQL major version. */
+export async function referenceFingerprint(pool: Pool, owner: string, roles: CoordinatorRoles | undefined, options?: AuditOptions): Promise<string> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL search_path = pg_catalog");
+    const lines = await derivedReference(client, assertIdentifier(owner, "owner role"), roles, options ?? {});
+    await client.query("ROLLBACK");
+    return createHash("sha256").update(lines.join("\n"), "utf8").digest("hex");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
-async function auditWith(client: PoolClient, schema: string, owner: string, roles: CoordinatorRoles | undefined, options: CoordinatorInstallOptions | undefined, strictTemp: boolean): Promise<string[]> {
+type Tokens = ReadonlyMap<string, string>;
+function tokensFor(owner: string, roles: CoordinatorRoles | undefined): Tokens {
+  const m = new Map<string, string>([[owner, "§owner"]]);
+  if (roles !== undefined) for (const [family, name] of Object.entries(roles)) m.set(name, `§${family}`);
+  return m;
+}
+function normalize(text: string, schema: string, tokens: Tokens): string {
+  let out = text.replace(new RegExp(`\\b${schema}\\b`, "g"), SCHEMA_TOKEN);
+  for (const [name, token] of tokens) out = out.replace(new RegExp(`\\b${name}\\b`, "g"), token);
+  return out;
+}
+
+/**
+ * Describes a schema from the system catalogs ONLY (no object of the schema is evaluated). Names of the schema and of the roles are replaced by tokens, so that a scratch schema and the live one compare equal.
+ * `withGrants` adds everything that depends on the roles (ACLs, role settings, memberships).
+ */
+async function describeSchema(client: PoolClient, schema: string, owner: string, roles: CoordinatorRoles | undefined, withGrants: boolean): Promise<string[]> {
+  const t = tokensFor(owner, roles);
+  const out: string[] = [];
+  const q = async <T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => (await client.query<T>(sql, params)).rows;
+  const add = (kind: string, text: string): void => { out.push(`${kind}|${normalize(text, schema, t)}`); };
+  const ns = (await q<{ owner: string; acl: string[] | null }>("SELECT pg_get_userbyid(nspowner) AS owner, coalesce(nspacl, acldefault('n'::\"char\", nspowner))::text[] AS acl FROM pg_namespace WHERE nspname = $1", [schema]))[0];
+  if (ns === undefined) return [`missing|schema ${SCHEMA_TOKEN} does not exist`];
+  add("schema", `owner=${ns.owner}`);
+  if (withGrants) for (const a of (ns.acl ?? []).sort()) add("schema-acl", a);
+  for (const r of await q<{ line: string }>(
+    `SELECT format('%s kind=%s owner=%s rls=%s forcerls=%s replident=%s persistence=%s options=%s partition=%s inherits=%s',
+       c.relname, c.relkind, pg_get_userbyid(c.relowner), c.relrowsecurity, c.relforcerowsecurity, c.relreplident, c.relpersistence, coalesce(c.reloptions::text, ''), c.relispartition,
+       (SELECT coalesce(string_agg(p.relname, ','), '') FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent WHERE i.inhrelid = c.oid)) AS line
+     FROM pg_class c WHERE c.relnamespace = $1::regnamespace`, [schema])) add("relation", r.line);
+  if (withGrants) {
+    for (const r of await q<{ line: string }>("SELECT c.relname || ' ' || a AS line FROM pg_class c, unnest(coalesce(c.relacl, acldefault((CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END)::\"char\", c.relowner))::text[]) a WHERE c.relnamespace = $1::regnamespace AND c.relkind <> 'i'", [schema])) add("relation-acl", r.line);
+    for (const r of await q<{ line: string }>("SELECT c.relname || '.' || at.attname || ' ' || a AS line FROM pg_class c JOIN pg_attribute at ON at.attrelid = c.oid, unnest(at.attacl::text[]) a WHERE c.relnamespace = $1::regnamespace AND at.attnum > 0 AND NOT at.attisdropped", [schema])) add("column-acl", r.line);
+  }
+  for (const r of await q<{ line: string }>(
+    `SELECT c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod) || ' notnull=' || a.attnotnull::text || ' default=' || coalesce(pg_get_expr(d.adbin, d.adrelid), '') || ' identity=' || a.attidentity::text || ' generated=' || a.attgenerated::text AS line
+     FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+     WHERE c.relnamespace = $1::regnamespace AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','f','p')`, [schema])) add("column", r.line);
+  for (const r of await q<{ line: string }>("SELECT c.relname || ' ' || x.conname || ' ' || pg_get_constraintdef(x.oid) AS line FROM pg_constraint x JOIN pg_class c ON c.oid = x.conrelid WHERE x.connamespace = $1::regnamespace", [schema])) add("constraint", r.line);
+  for (const r of await q<{ line: string }>("SELECT indexdef AS line FROM pg_indexes WHERE schemaname = $1", [schema])) add("index", r.line);
+  for (const r of await q<{ line: string }>("SELECT pg_get_triggerdef(t.oid) || ' enabled=' || t.tgenabled::text AS line FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal", [schema])) add("trigger", r.line);
+  for (const r of await q<{ line: string }>("SELECT pg_get_ruledef(w.oid) AS line FROM pg_rewrite w JOIN pg_class c ON c.oid = w.ev_class WHERE c.relnamespace = $1::regnamespace AND c.relkind <> 'v'", [schema])) add("rule", r.line);
+  for (const r of await q<{ line: string }>("SELECT c.relname || ' ' || p.polname || ' cmd=' || p.polcmd::text || ' permissive=' || p.polpermissive::text || ' qual=' || coalesce(pg_get_expr(p.polqual, p.polrelid), '') || ' check=' || coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '') AS line FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = $1::regnamespace", [schema])) add("policy", r.line);
+  for (const r of await q<{ line: string }>("SELECT c.relname || ' inherited by ' || n.nspname || '.' || k.relname AS line FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhparent JOIN pg_class k ON k.oid = i.inhrelid JOIN pg_namespace n ON n.oid = k.relnamespace WHERE c.relnamespace = $1::regnamespace", [schema])) add("inheritance", r.line);
+  for (const r of await q<{ line: string }>("SELECT pub.pubname || ' ' || c.relname AS line FROM pg_publication_rel pr JOIN pg_publication pub ON pub.oid = pr.prpubid JOIN pg_class c ON c.oid = pr.prrelid WHERE c.relnamespace = $1::regnamespace", [schema])) add("publication", r.line);
+  for (const r of await q<{ line: string }>("SELECT pg_get_userbyid(d.defaclrole) || ' ' || d.defaclobjtype::text || ' ' || d.defaclacl::text AS line FROM pg_default_acl d WHERE d.defaclnamespace = $1::regnamespace", [schema])) add("default-acl", r.line);
+  for (const r of await q<{ line: string }>(
+    `SELECT pg_get_functiondef(p.oid) || ' owner=' || pg_get_userbyid(p.proowner) || ' secdef=' || p.prosecdef::text || ' config=' || coalesce(p.proconfig::text, '') || ' leakproof=' || p.proleakproof::text AS line
+     FROM pg_proc p WHERE p.pronamespace = $1::regnamespace`, [schema])) add("function", r.line);
+  if (withGrants) for (const r of await q<{ line: string }>("SELECT p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ') ' || a AS line FROM pg_proc p, unnest(coalesce(p.proacl, acldefault('f'::\"char\", p.proowner))::text[]) a WHERE p.pronamespace = $1::regnamespace", [schema])) add("function-acl", r.line);
+  for (const r of await q<{ line: string }>("SELECT ty.typname || ' kind=' || ty.typtype::text || ' owner=' || pg_get_userbyid(ty.typowner) AS line FROM pg_type ty WHERE ty.typnamespace = $1::regnamespace AND ty.typrelid = 0 AND ty.typcategory <> 'A'", [schema])) add("type", r.line);
+  if (roles !== undefined) {
+    for (const [family, name] of Object.entries(roles)) {
+      for (const r of await q<{ line: string }>("SELECT coalesce(d.datname, '*') || ' ' || cfg AS line FROM pg_db_role_setting s JOIN pg_roles u ON u.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) cfg WHERE u.rolname = $1", [name])) add("role-setting", `${family} ${r.line}`);
+    }
+    for (const r of await q<{ line: string }>("SELECT coalesce(d.datname, '*') || ' ' || cfg AS line FROM pg_db_role_setting s JOIN pg_roles u ON u.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) cfg WHERE u.rolname = $1", [owner])) add("owner-setting", r.line);
+  }
+  if (!withGrants) return out.filter((l) => !l.startsWith("role-setting") && !l.startsWith("owner-setting")).sort();
+  return out.sort();
+}
+
+/**
+ * Derives the reference: the build's own DDL (and, when roles are given, grants and role settings) installed in a THROWAWAY schema of the same name pattern, described, and rolled back. Runs inside the caller's transaction
+ * (which the caller rolls back): ALTER ROLE ... SET and CREATE SCHEMA are transactional, nothing survives.
+ */
+async function derivedReference(client: PoolClient, owner: string, roles: CoordinatorRoles | undefined, options: AuditOptions): Promise<string[]> {
+  const scratch = `coord_ref_${randomBytes(6).toString("hex")}`;
+  await client.query("SAVEPOINT reference");
+  try {
+    await client.query(coordinatorSchemaSql({ schema: scratch, owner, ...(options.ordinaryMinApprovals === undefined ? {} : { ordinaryMinApprovals: options.ordinaryMinApprovals }) }));
+    if (roles !== undefined) {
+      // The reference must describe what THIS BUILD sets, not what the live roles happen to carry: wipe the settings of the roles (transactionally: rolled back) before the build's own grants set them again.
+      const db = (await client.query<{ d: string }>("SELECT current_database() AS d")).rows[0]!.d;
+      for (const name of [owner, ...Object.values(roles)]) await client.query(`ALTER ROLE ${name} RESET ALL; ALTER ROLE ${name} IN DATABASE ${escapeIdentifier(db)} RESET ALL`);
+      await client.query(coordinatorGrantsSql(scratch, owner, roles));
+    }
+    const lines = await describeSchema(client, scratch, owner, roles, roles !== undefined);
+    return lines;
+  } finally {
+    await client.query("ROLLBACK TO SAVEPOINT reference").catch(() => undefined);
+  }
+}
+
+/**
+ * ABSOLUTE checks on the roles (a reference derived from the live roles could not judge their own attributes): the owner is a plain NOLOGIN role, belongs to nobody, and NOBODY belongs to it (membership with
+ * SET or ADMIN rights is the key to the schema); the application roles are plain, belong to nobody, and cannot create schemas in the database.
+ */
+async function roleViolations(client: PoolClient, owner: string, roles: CoordinatorRoles | undefined): Promise<string[]> {
   const v: string[] = [];
   const q = async <T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => (await client.query<T>(sql, params)).rows;
-  const ns = (await q<{ owner: string }>("SELECT pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1", [schema]))[0];
-  if (ns === undefined) return [`schema ${schema} does not exist`];
-  if (ns.owner !== owner) v.push(`schema owner is ${ns.owner}, expected ${owner}`);
-  const objects = await q<{ kind: string; name: string; owner: string }>(
-    `SELECT CASE c.relkind WHEN 'r' THEN 'table' WHEN 'S' THEN 'sequence' WHEN 'i' THEN 'index' ELSE c.relkind::text END AS kind, c.relname AS name, pg_get_userbyid(c.relowner) AS owner
-       FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND c.relkind IN ('r','S','v','m','f','p')
-     UNION ALL SELECT 'function', p.proname, pg_get_userbyid(p.proowner) FROM pg_proc p WHERE p.pronamespace = $1::regnamespace`, [schema]);
-  for (const o of objects) if (o.owner !== owner) v.push(`${o.kind} ${o.name} is owned by ${o.owner}, expected ${owner}`);
-  const tables = objects.filter((o) => o.kind === "table").map((o) => o.name);
-  for (const t of EXPECTED_TABLES) if (!tables.includes(t)) v.push(`table ${t} is missing`);
-  for (const t of tables) if (!EXPECTED_TABLES.includes(t)) v.push(`unexpected table ${t}`);
-  // Nothing of the audited schema is executed until it is shown to be what this build created: a plain TABLE (not a view, not a foreign table) owned by the owner, with the expected columns.
-  const plain = async (table: string, columns: string[]): Promise<boolean> => {
-    const t = (await q<{ relkind: string; owner: string }>("SELECT c.relkind::text AS relkind, pg_get_userbyid(c.relowner) AS owner FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND c.relname = $2", [schema, table]))[0];
-    if (t === undefined) { v.push(`${table} is missing`); return false; }
-    if (t.relkind !== "r") { v.push(`${table} is not a plain table (relkind ${t.relkind}): it was NOT read`); return false; }
-    if (t.owner !== owner) { v.push(`${table} is owned by ${t.owner}, expected ${owner}: it was NOT read`); return false; }
-    const cols = (await q<{ attname: string }>("SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = $1::regnamespace AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", [schema, table])).map((c) => c.attname);
-    if (cols.join(",") !== columns.join(",")) { v.push(`${table} has unexpected columns (${cols.join(",")}): it was NOT read`); return false; }
-    return true;
+  const attrs = async (name: string, who: string, login: boolean): Promise<void> => {
+    const r = (await q<{ rolsuper: boolean; rolcanlogin: boolean; rolcreaterole: boolean; rolcreatedb: boolean; rolreplication: boolean; rolbypassrls: boolean }>("SELECT rolsuper, rolcanlogin, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls FROM pg_roles WHERE rolname = $1", [name]))[0];
+    if (r === undefined) { v.push(`${who} role ${name} does not exist`); return; }
+    if (r.rolsuper || r.rolcreaterole || r.rolcreatedb || r.rolreplication || r.rolbypassrls) v.push(`${who} role ${name} has elevated attributes`);
+    if (!login && r.rolcanlogin) v.push(`${who} role ${name} can log in (it must never be used by an application)`);
+    for (const g of await q<{ rolname: string; admin_option: boolean }>("SELECT g.rolname, m.admin_option FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = $1", [name])) v.push(`${who} role ${name} is a member of role ${g.rolname} (membership may let it SET ROLE or inherit privileges)`);
   };
-  const infoOk = await plain("schema_info", ["version", "ddl_sha256", "catalog_sha256"]);
-  const configOk = await plain("config", ["singleton", "ordinary_min"]);
-  const info = infoOk ? (await q<{ version: number; ddl_sha256: string; catalog_sha256: string }>(`SELECT version, ddl_sha256, catalog_sha256 FROM ${schema}.schema_info`))[0] : undefined;
-  if (infoOk && info === undefined) v.push("schema_info is empty (not a schema this build installed)");
-  if (info !== undefined) {
-    if (info.version !== COORDINATOR_SCHEMA_VERSION) v.push(`schema version ${info.version}, this build needs ${COORDINATOR_SCHEMA_VERSION} (there is no migration path)`);
-    if (options !== undefined && info.ddl_sha256 !== coordinatorDdlFingerprint(options)) v.push("the DDL fingerprint differs from the one this build installs for these options");
-    if (configOk && info.catalog_sha256 !== (await catalogFingerprint(client, schema))) v.push("the live catalog (function bodies, constraints, triggers, columns, indexes or config) differs from what was installed");
-  }
-  const triggers = await q<{ name: string; enabled: string; table: string }>(
-    "SELECT t.tgname AS name, t.tgenabled AS enabled, c.relname AS table FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal", [schema]);
-  for (const t of EXPECTED_TRIGGERS) {
-    const found = triggers.find((x) => x.name === t);
-    if (found === undefined) v.push(`trigger ${t} is missing`);
-    else if (found.enabled !== "O") v.push(`trigger ${t} is not enabled (tgenabled=${found.enabled})`);
-  }
-  const fns = await q<{ name: string; secdef: boolean; config: string[] | null; public_exec: boolean }>(
-    `SELECT p.proname AS name, p.prosecdef AS secdef, p.proconfig AS config, has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec FROM pg_proc p WHERE p.pronamespace = $1::regnamespace`, [schema]);
-  for (const f of fns) {
-    if (f.public_exec) v.push(`function ${f.name} is executable by PUBLIC`);
-    if (!(f.config ?? []).some((c) => c === "search_path=" || c === 'search_path=""')) v.push(`function ${f.name} does not pin an empty search_path`);
-    if (API_FUNCTIONS.includes(f.name) && !f.secdef) v.push(`API function ${f.name} is not SECURITY DEFINER`);
-    if (!API_FUNCTIONS.includes(f.name) && f.secdef) v.push(`internal function ${f.name} must not be SECURITY DEFINER`);
-  }
-  for (const f of API_FUNCTIONS) if (!fns.some((x) => x.name === f)) v.push(`API function ${f} is missing`);
-  const pubTables = await q<{ obj: string }>(`SELECT c.relname AS obj FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r' AND has_table_privilege('public', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')`, [schema]);
-  const pubSeqs = await q<{ obj: string }>(`SELECT c.relname AS obj FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege('public', c.oid, 'USAGE,SELECT,UPDATE') ELSE false END`, [schema]);
-  for (const p of [...pubTables, ...pubSeqs]) v.push(`PUBLIC has privileges on ${p.obj}`);
-  if ((await q<{ ok: boolean }>("SELECT has_schema_privilege('public', $1, 'USAGE,CREATE') AS ok", [schema]))[0]?.ok) v.push("PUBLIC has privileges on the schema");
+  await attrs(owner, "owner", false);
+  for (const m of await q<{ rolname: string; admin_option: boolean }>("SELECT u.rolname, m.admin_option FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member WHERE g.rolname = $1", [owner])) v.push(`role ${m.rolname} is a member of the owner role${m.admin_option ? " WITH ADMIN OPTION" : ""}: it can rewrite the whole schema`);
   if (roles !== undefined) {
-    const names = Object.entries(roles) as [string, string][];
-    for (const [family, role] of names) {
-      const exists = await q("SELECT 1 FROM pg_roles WHERE rolname = $1", [role]);
-      if (exists.length === 0) { v.push(`role ${role} (${family}) does not exist`); continue; }
-      const flags = (await q<{ rolsuper: boolean; rolcreaterole: boolean; rolcreatedb: boolean; rolbypassrls: boolean; rolreplication: boolean }>("SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolreplication FROM pg_roles WHERE rolname = $1", [role]))[0];
-      if (flags?.rolsuper || flags?.rolcreaterole || flags?.rolcreatedb || flags?.rolbypassrls || flags?.rolreplication) v.push(`role ${role} (${family}) has elevated attributes`);
-      const memberOf = await q<{ rolname: string }>("SELECT g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = $1", [role]);
-      for (const g of memberOf) v.push(`role ${role} (${family}) is a member of role ${g.rolname} (membership may let it SET ROLE or inherit privileges)`);
-      if ((await q<{ ok: boolean }>("SELECT CASE WHEN to_regclass($2 || '.claims') IS NULL THEN false ELSE has_column_privilege($1, $2 || '.claims', 'claim_token_hash', 'SELECT') END AS ok", [role, schema]))[0]?.ok) v.push(`role ${role} (${family}) can read the claim token hash`);
-      if (strictTemp && (await q<{ ok: boolean }>("SELECT has_database_privilege($1, current_database(), 'TEMP') AS ok", [role]))[0]?.ok) v.push(`role ${role} (${family}) holds the TEMP privilege on the database (can create temporary objects: revoke it from PUBLIC and from the role)`);
-      const writes = await q<{ obj: string; priv: string }>(
-        `SELECT c.relname AS obj, p.priv FROM pg_class c, unnest(ARRAY['INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p(priv)
-          WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r' AND has_table_privilege($2, c.oid, p.priv)`, [schema, role]);
-      for (const w of writes) v.push(`role ${role} (${family}) holds ${w.priv} on ${w.obj}`);
-      const cols = await q<{ obj: string }>(
-        `SELECT c.relname AS obj FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r' AND (has_any_column_privilege($2, c.oid, 'INSERT') OR has_any_column_privilege($2, c.oid, 'UPDATE'))`, [schema, role]);
-      for (const c of cols) v.push(`role ${role} (${family}) holds a column write privilege on ${c.obj}`);
-      const seqs = await q<{ obj: string }>(`SELECT c.relname AS obj FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege($2, c.oid, 'USAGE,SELECT,UPDATE') ELSE false END`, [schema, role]);
-      for (const s of seqs) v.push(`role ${role} (${family}) holds a privilege on sequence ${s.obj}`);
-      if ((await q<{ ok: boolean }>("SELECT has_schema_privilege($1, $2, 'CREATE') AS ok", [role, schema]))[0]?.ok) v.push(`role ${role} (${family}) can CREATE in the schema`);
-      if (!(await q<{ ok: boolean }>("SELECT has_schema_privilege($1, $2, 'USAGE') AS ok", [role, schema]))[0]?.ok) v.push(`role ${role} (${family}) has no USAGE on the schema`);
-      const allowed = family in ROLE_FUNCTIONS ? ROLE_FUNCTIONS[family as keyof typeof ROLE_FUNCTIONS].map((f) => f.slice(0, f.indexOf("("))) : [];
-      const execs = await q<{ name: string; ok: boolean }>(`SELECT p.proname AS name, has_function_privilege($2, p.oid, 'EXECUTE') AS ok FROM pg_proc p WHERE p.pronamespace = $1::regnamespace`, [schema, role]);
-      for (const e of execs) {
-        if (e.ok && !allowed.includes(e.name)) v.push(`role ${role} (${family}) can EXECUTE ${e.name}`);
-        if (!e.ok && allowed.includes(e.name)) v.push(`role ${role} (${family}) cannot EXECUTE ${e.name}`);
-      }
+    for (const [family, name] of Object.entries(roles)) {
+      await attrs(name, `application (${family})`, true);
+      if ((await q<{ ok: boolean }>("SELECT has_database_privilege($1, current_database(), 'CREATE') AS ok", [name]))[0]?.ok) v.push(`role ${name} (${family}) can CREATE in the database (it could plant a schema)`);
+    }
+  }
+  return v;
+}
+
+async function auditWith(client: PoolClient, schema: string, owner: string, roles: CoordinatorRoles | undefined, options: AuditOptions | CoordinatorInstallOptions | undefined): Promise<string[]> {
+  const opts: AuditOptions = (options ?? {}) as AuditOptions;
+  const v: string[] = await roleViolations(client, owner, roles);
+  const withGrants = roles !== undefined;
+  const live = await describeSchema(client, schema, owner, roles, withGrants);
+  let expected: string[] | undefined;
+  if (opts.expectedFingerprint !== undefined) {
+    const fp = createHash("sha256").update(live.join("\n"), "utf8").digest("hex");
+    if (fp !== opts.expectedFingerprint) v.push(`the live catalog fingerprint ${fp.slice(0, 16)}… differs from the pinned reference ${opts.expectedFingerprint.slice(0, 16)}…`);
+  } else {
+    try {
+      expected = await derivedReference(client, owner, roles, opts);
+    } catch (err) {
+      return [`the reference could not be derived by this connection (it needs the right to create a schema owned by the owner role; otherwise pin a fingerprint from referenceFingerprint): ${(err as Error).message}`];
+    }
+    const liveSet = new Set(live);
+    const refSet = new Set(expected);
+    for (const l of live) if (!refSet.has(l)) v.push(`unexpected or different in the live catalog: ${l.length > 400 ? `${l.slice(0, 400)}…` : l}`);
+    for (const l of expected) if (!liveSet.has(l)) v.push(`missing from the live catalog: ${l.length > 400 ? `${l.slice(0, 400)}…` : l}`);
+  }
+  if (roles !== undefined && opts.strictTemp === true) {
+    for (const [family, role] of Object.entries(roles)) {
+      const r = await client.query<{ ok: boolean }>("SELECT has_database_privilege($1, current_database(), 'TEMP') AS ok", [role]);
+      if (r.rows[0]?.ok) v.push(`role ${role} (${family}) holds the TEMP privilege on the database (can create temporary objects: revoke it from PUBLIC and from the role)`);
+    }
+  }
+  // Only now that the live catalog matched the reference are the two plain tables READ (verified: owner-owned, no policy, no rule, no view): the schema version and the ordinary minimum.
+  if (v.length === 0) {
+    try {
+      const info = (await client.query<{ version: number }>(`SELECT version FROM ${schema}.schema_info`)).rows;
+      if (info.length !== 1 || info[0]?.version !== COORDINATOR_SCHEMA_VERSION) v.push(`schema version ${String(info[0]?.version)}, this build needs ${COORDINATOR_SCHEMA_VERSION} (there is no migration path)`);
+      const cfg = (await client.query<{ ordinary_min: number }>(`SELECT ordinary_min FROM ${schema}.config`)).rows;
+      const wanted = opts.ordinaryMinApprovals ?? 1;
+      if (cfg.length !== 1 || cfg[0]?.ordinary_min !== wanted) v.push(`config.ordinary_min is ${String(cfg[0]?.ordinary_min)}, expected ${wanted}`);
+    } catch (err) {
+      v.push(`the schema version and the ordinary minimum could not be read by this connection (${(err as Error).message}): run the audit as an administrator or as the reader role`);
     }
   }
   return v;
