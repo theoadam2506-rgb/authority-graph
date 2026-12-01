@@ -99,7 +99,7 @@ export async function grantCoordinatorRoles(pool: Pool, schema: string, owner: s
 }
 
 /**
- * Read-only audit of an installed schema against the reference derived by this build (see the trust boundary above). Returns the list of violations: every difference between the live catalog and the
+ * Audit of an installed schema (it changes nothing that survives, but it is NOT passive: it runs in a transaction that creates and rolls back a scratch schema, so event triggers fire and catalog locks are taken meanwhile) against the reference derived by this build (see the trust boundary above). Returns the list of violations: every difference between the live catalog and the
  * reference (an object that should not exist, one that is missing, one that differs: owner, ACL, column ACL, function body and settings, trigger, constraint, index, rule, policy, row-level security flag,
  * inheritance, publication, default privilege, type, view, sequence), plus the roles' attributes, memberships, per-role GUC settings and database privileges. Empty = exactly what this build installs.
  */
@@ -171,9 +171,21 @@ async function describeSchema(client: PoolClient, schema: string, owner: string,
     for (const r of await q<{ line: string }>("SELECT c.relname || '.' || at.attname || ' ' || a AS line FROM pg_class c JOIN pg_attribute at ON at.attrelid = c.oid, unnest(at.attacl::text[]) a WHERE c.relnamespace = $1::regnamespace AND at.attnum > 0 AND NOT at.attisdropped", [schema])) add("column-acl", r.line);
   }
   for (const r of await q<{ line: string }>(
-    `SELECT c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod) || ' notnull=' || a.attnotnull::text || ' default=' || coalesce(pg_get_expr(d.adbin, d.adrelid), '') || ' identity=' || a.attidentity::text || ' generated=' || a.attgenerated::text AS line
+    `SELECT c.relname || '.' || a.attname || ' collation=' || a.attcollation::regcollation::text || ' stattarget=' || coalesce(a.attstattarget::text, '') || ' attoptions=' || coalesce(a.attoptions::text, '') || ' ' || format_type(a.atttypid, a.atttypmod) || ' notnull=' || a.attnotnull::text || ' default=' || coalesce(pg_get_expr(d.adbin, d.adrelid), '') || ' identity=' || a.attidentity::text || ' generated=' || a.attgenerated::text AS line
      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
      WHERE c.relnamespace = $1::regnamespace AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','f','p')`, [schema])) add("column", r.line);
+  for (const r of await q<{ line: string }>("SELECT c.relname || ' type=' || s.seqtypid::regtype::text || ' start=' || s.seqstart || ' inc=' || s.seqincrement || ' min=' || s.seqmin || ' max=' || s.seqmax || ' cache=' || s.seqcache || ' cycle=' || s.seqcycle::text AS line FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid WHERE c.relnamespace = $1::regnamespace", [schema])) add("sequence", r.line);
+  // Every OTHER kind of object that can live in a schema (none exists in the reference): operators, collations, text-search objects, extended statistics, conversions, operator classes and families.
+  for (const r of await q<{ line: string }>(`SELECT 'operator ' || oprname::text AS line FROM pg_operator WHERE oprnamespace = $1::regnamespace
+      UNION ALL SELECT 'collation ' || collname::text FROM pg_collation WHERE collnamespace = $1::regnamespace
+      UNION ALL SELECT 'ts-config ' || cfgname::text FROM pg_ts_config WHERE cfgnamespace = $1::regnamespace
+      UNION ALL SELECT 'ts-dict ' || dictname::text FROM pg_ts_dict WHERE dictnamespace = $1::regnamespace
+      UNION ALL SELECT 'ts-parser ' || prsname::text FROM pg_ts_parser WHERE prsnamespace = $1::regnamespace
+      UNION ALL SELECT 'ts-template ' || tmplname::text FROM pg_ts_template WHERE tmplnamespace = $1::regnamespace
+      UNION ALL SELECT 'statistics ' || stxname::text FROM pg_statistic_ext WHERE stxnamespace = $1::regnamespace
+      UNION ALL SELECT 'conversion ' || conname::text FROM pg_conversion WHERE connamespace = $1::regnamespace
+      UNION ALL SELECT 'opclass ' || opcname::text FROM pg_opclass WHERE opcnamespace = $1::regnamespace
+      UNION ALL SELECT 'opfamily ' || opfname::text FROM pg_opfamily WHERE opfnamespace = $1::regnamespace`, [schema])) add("other-object", r.line);
   for (const r of await q<{ line: string }>("SELECT c.relname || ' ' || x.conname || ' ' || pg_get_constraintdef(x.oid) AS line FROM pg_constraint x JOIN pg_class c ON c.oid = x.conrelid WHERE x.connamespace = $1::regnamespace", [schema])) add("constraint", r.line);
   for (const r of await q<{ line: string }>("SELECT indexdef AS line FROM pg_indexes WHERE schemaname = $1", [schema])) add("index", r.line);
   for (const r of await q<{ line: string }>("SELECT pg_get_triggerdef(t.oid) || ' enabled=' || t.tgenabled::text AS line FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal", [schema])) add("trigger", r.line);
@@ -234,6 +246,9 @@ async function roleViolations(client: PoolClient, owner: string, roles: Coordina
     for (const g of await q<{ rolname: string; admin_option: boolean }>("SELECT g.rolname, m.admin_option FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = $1", [name])) v.push(`${who} role ${name} is a member of role ${g.rolname} (membership may let it SET ROLE or inherit privileges)`);
   };
   await attrs(owner, "owner", false);
+  // The owner's DEFAULT PRIVILEGES (global or in any schema) apply to every object the build creates as the owner, in the live schema AND in the derived reference, so a comparison cannot see them: refuse them absolutely.
+  for (const d of await q<{ line: string }>("SELECT coalesce(n.nspname, '*') || ' ' || d.defaclobjtype::text || ' ' || d.defaclacl::text AS line FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace WHERE d.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = $1)", [owner])) v.push(`the owner role has default privileges (${d.line}): they would grant access to every object it creates; remove them with ALTER DEFAULT PRIVILEGES … REVOKE`);
+  if ((await q<{ n: string }>("SELECT current_setting('max_prepared_transactions') AS n"))[0]?.n !== "0") v.push("max_prepared_transactions is not 0: a prepared transaction keeps its locks past the end of its session and the lease of its claim");
   for (const m of await q<{ rolname: string; admin_option: boolean }>("SELECT u.rolname, m.admin_option FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member WHERE g.rolname = $1", [owner])) v.push(`role ${m.rolname} is a member of the owner role${m.admin_option ? " WITH ADMIN OPTION" : ""}: it can rewrite the whole schema`);
   if (roles !== undefined) {
     for (const [family, name] of Object.entries(roles)) {

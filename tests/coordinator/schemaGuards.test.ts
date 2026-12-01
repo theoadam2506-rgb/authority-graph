@@ -166,7 +166,7 @@ d("structural guards (raw SQL as the administrator)", () => {
   });
 
   it("TRUNCATE is refused on every table, even for the administrator; config and schema_info are frozen", async () => {
-    for (const t of ["runs", "decisions", "claims", "outbox"]) expect(await refused(`TRUNCATE ${S()}.${t} CASCADE`), `${t} itself (not only a table reached through CASCADE) refuses TRUNCATE`).toMatch(new RegExp(`TRUNCATE on \\S+\\.${t} is forbidden`));
+    for (const t of ["runs", "decisions", "claims", "outbox", "outbox_history", "config", "schema_info"]) expect(await refused(`TRUNCATE ${S()}.${t} CASCADE`), `${t} itself (not only a table reached through CASCADE) refuses TRUNCATE`).toMatch(new RegExp(`TRUNCATE on \\S+\\.${t} is forbidden`));
     expect(await refused(`UPDATE ${S()}.config SET ordinary_min = 2`)).toMatch(/UPDATE .* forbidden/);
     expect(await refused(`UPDATE ${S()}.schema_info SET version = 99`)).toMatch(/UPDATE .* forbidden/);
   });

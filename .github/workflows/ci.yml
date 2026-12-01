@@ -151,6 +151,7 @@ jobs:
           tests/coordinator/deliveryStates.test.ts
           tests/coordinator/deadlines.test.ts
           tests/coordinator/killers.test.ts
+          tests/coordinator/auditBlindSpots.test.ts
           tests/coordinator/policyDifferential.test.ts
           tests/coordinator/policy.test.ts
           tests/coordinator/dispatchSafety.test.ts

@@ -393,6 +393,11 @@ DECLARE
   have pg_catalog.text;
 BEGIN
   IF TG_TABLE_NAME = 'runs' THEN
+    -- A decision takes effect at COMMIT, not at the call: a worker that held its transaction open past its lease (nothing stops it: it holds the run lock, so nobody could take over) is refused here.
+    IF TG_OP = 'UPDATE' AND NEW.state = 'DECIDED' AND OLD.state <> 'DECIDED' AND NOT EXISTS (
+         SELECT 1 FROM ${S}.claims c WHERE c.run_id = NEW.run_id AND c.fencing_epoch = NEW.decided_fencing_epoch AND NOT c.released AND c.lease_expires_at > clock_timestamp()) THEN
+      RAISE EXCEPTION 'coordinator: the lease of run % expired before its decision was committed', NEW.run_id USING ERRCODE = 'P0001';
+    END IF;
     SELECT x.run_id, x.state INTO r FROM ${S}.runs x WHERE x.run_id = NEW.run_id;
     SELECT o.kind INTO have FROM ${S}.outbox o WHERE o.run_id = NEW.run_id AND o.kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED');
     IF (r.state = 'DECIDED' AND have IS DISTINCT FROM 'RUN_APPROVED_DECIDED') OR (r.state = 'REJECTED' AND have IS DISTINCT FROM 'RUN_REJECTED')
@@ -423,6 +428,8 @@ CREATE TRIGGER outbox_history_no_truncate BEFORE TRUNCATE ON ${S}.outbox_history
 CREATE TRIGGER outbox_guard BEFORE INSERT OR UPDATE ON ${S}.outbox FOR EACH ROW EXECUTE FUNCTION ${S}.outbox_guard();
 CREATE TRIGGER outbox_no_delete BEFORE DELETE ON ${S}.outbox FOR EACH ROW EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE TRIGGER outbox_no_truncate BEFORE TRUNCATE ON ${S}.outbox FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();
+CREATE TRIGGER config_no_truncate BEFORE TRUNCATE ON ${S}.config FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();
+CREATE TRIGGER schema_info_no_truncate BEFORE TRUNCATE ON ${S}.schema_info FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE TRIGGER config_frozen BEFORE UPDATE OR DELETE ON ${S}.config FOR EACH ROW EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE TRIGGER schema_info_frozen BEFORE UPDATE OR DELETE ON ${S}.schema_info FOR EACH ROW EXECUTE FUNCTION ${S}.forbid_mutation();
 CREATE CONSTRAINT TRIGGER runs_outbox_pairing AFTER INSERT OR UPDATE ON ${S}.runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${S}.run_outbox_pairing();
