@@ -82,6 +82,16 @@ d("structural guards (raw SQL as the administrator)", () => {
       [`UPDATE ${S()}.runs SET state = 'DECIDED', outcome = 'APPROVED', decided_fencing_epoch = ${epoch}, version = version + 1 WHERE run_id = $1`, [id]],
     ]);
     expect(await attempt(1)).toMatch(/claim expired or was released/); // no claim at all
+    {
+      // the BEFORE-UPDATE guard refuses at the STATEMENT, not only the deferred trigger at COMMIT (two layers: this pins the first)
+      const c = await h.owner.connect();
+      try {
+        await c.query("BEGIN");
+        await c.query(`INSERT INTO ${S()}.outbox (event_id, run_id, kind, payload) VALUES ($2, $1, 'RUN_APPROVED_DECIDED', '{}')`, [id, `e-${id}-stmt`]);
+        const r = await c.query(`UPDATE ${S()}.runs SET state = 'DECIDED', outcome = 'APPROVED', decided_fencing_epoch = 1, version = version + 1 WHERE run_id = $1`, [id]).then(() => "accepted until COMMIT", (e: Error) => e.message);
+        expect(r).toMatch(/claim expired or was released/);
+      } finally { await c.query("ROLLBACK").catch(() => undefined); c.release(); }
+    }
     const w1 = identity(id, "w1");
     const claim = await h.store.claimRun({ ...w1, leaseMs: 60_000 });
     expect(await attempt(claim.fencingEpoch + 1)).toMatch(/claim expired or was released/); // wrong epoch

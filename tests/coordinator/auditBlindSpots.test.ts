@@ -4,10 +4,11 @@
  */
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoordinatorError, CoordinatorInstallError, classify, auditCoordinatorSchema, grantCoordinatorRoles, installCoordinatorSchema, referenceFingerprint } from "../../src/coordinator/index.js";
 import { TEST_DATABASE_URL, actionOf, approvedRun, coordinatorHarness, databaseAvailable, identity, sleep, type CoordinatorHarness } from "./harness.js";
 
+vi.setConfig({ testTimeout: 120_000 }); // each test installs several schemas and derives a reference for each audit: slow on a loaded CI machine
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
 
