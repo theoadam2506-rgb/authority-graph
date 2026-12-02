@@ -16,7 +16,7 @@ const SIGN = "SECURITY DEFINER SET search_path = '' AS $f$";
 /** [name, file, from, to, expected occurrences] */
 const MUTANTS = [
   // ---- the store: error classification, transactions, timeouts, deadlines, strict JSON
-  ["B5: any 5-character `code` (EPIPE, ECONNRESET...) is taken for a server answer", STORE, "if (err instanceof DatabaseError && typeof err.code === \"string\" && !CONNECTION_LOST(err.code) && !(terminal && commitSent)) {", "if (typeof (err as { code?: unknown }).code === \"string\" && !CONNECTION_LOST((err as { code: string }).code) && !(terminal && commitSent)) {", 1],
+  ["B5: any 5-character `code` (EPIPE, ECONNRESET...) is taken for a server answer", STORE, "if (err instanceof DatabaseError && typeof err.code === \"string\" && !CONNECTION_LOST(err.code) && !terminal) {", "if (typeof (err as { code?: unknown }).code === \"string\" && !CONNECTION_LOST((err as { code: string }).code) && !terminal) {", 1],
   ["B5: a lost COMMIT answer is reported as a plain error, not as uncertain", STORE, "  if (commitSent) return new CoordinatorError(\"COMMIT_UNCERTAIN\"", "  if (false as boolean) return new CoordinatorError(\"COMMIT_UNCERTAIN\"", 1],
   ["B5: a connection-class SQLSTATE (08xxx, 57P01-03) is reported as a refusal by the database", STORE, "const CONNECTION_LOST = (code: string): boolean => code.startsWith(\"08\") || code === \"57P01\" || code === \"57P02\" || code === \"57P03\";", "const CONNECTION_LOST = (_code: string): boolean => false;", 1],
   ["temporary objects are not discarded before a call", STORE, "this.settings = `DISCARD TEMP; SET LOCAL lock_timeout =", "this.settings = `SET LOCAL lock_timeout =", 1],
@@ -158,11 +158,11 @@ const MUTANTS = [
   // ---- cycle 4: D1-D9 and the deployment contract
   ["D7: a connection that arrives after the deadline is leaked (never released)", STORE, "acquiring.then((c) => { if (timedOut) c.release(); }", "acquiring.then((c) => { if (timedOut) void c; }", 1],
   ["D7: a connection that arrives after the deadline is destroyed (one reconnection per expired waiter)", STORE, "acquiring.then((c) => { if (timedOut) c.release(); }", "acquiring.then((c) => { if (timedOut) c.release(true); }", 1],
-  ["D4: FATAL and PANIC after COMMIT are taken for a definite answer", STORE, "&& !(terminal && commitSent)) {", ") {", 1],
+  ["D4: FATAL and PANIC after COMMIT are taken for a definite answer", STORE, "&& !terminal) {", ") {", 1],
   ["D6: a connection lost before COMMIT is returned as a raw driver error", STORE, "if (terminal || (err instanceof DatabaseError && typeof err.code === \"string\") || isTransportError(err)) return new CoordinatorError(\"CONNECTION_LOST\"", "if (false as boolean) return new CoordinatorError(\"CONNECTION_LOST\"", 1],
   ["D6: a lost lease at COMMIT is reported as a generic storage refusal", DDL, "(run %)', NEW.run_id USING ERRCODE = 'CR001', DETAIL = 'CLAIM_EXPIRED';", "(run %)', NEW.run_id USING ERRCODE = 'P0001';", 1],
-  ["D5: the store does not ask for synchronous_commit = on", STORE, "SET LOCAL synchronous_commit = on; ", "", 1],
-  ["D5: the store does not verify that synchronous_commit is in effect", STORE, "if (last?.rows?.[0]?.sc !== \"on\") throw", "if (false as boolean) throw", 1],
+  ["D5: the store does not ask for synchronous_commit = on", STORE, "SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN pg_catalog.current_setting('synchronous_commit') = 'remote_apply' THEN 'remote_apply' ELSE 'on' END, true) AS sc", "SELECT pg_catalog.current_setting('synchronous_commit') AS sc", 1],
+  ["D5: the store does not verify that synchronous_commit is in effect", STORE, "if (last?.rows?.[0]?.sc !== \"on\" && last?.rows?.[0]?.sc !== \"remote_apply\") throw", "if (false as boolean) throw", 1],
   ["D2: a record variable of outbox_record_attempt is not pg_catalog-qualified (temp-table shadowing)", DDL, "  o pg_catalog.record;\n  r pg_catalog.record;\n", "  o record;\n  r record;\n", 1],
   ["D2: v_to of outbox_resolve_uncertain is not pg_catalog-qualified", DDL, "  v_to pg_catalog.text;\n", "  v_to text;\n", 1],
   ["D3: the validity and readiness of an index are not described", INSTALL, "|| ' valid=' || x.indisvalid::text || ' ready=' || x.indisready::text || ' live='", "|| ' valid=t ready=t live='", 1],
@@ -172,6 +172,10 @@ const MUTANTS = [
   ["deployment: the owner's CREATE right on the database goes unnoticed", INSTALL, "if ((await q<{ ok: boolean }>(\"SELECT has_database_privilege($1, current_database(), 'CREATE') AS ok\", [owner]))[0]?.ok)", "if (false as boolean)", 1],
   ["deployment: objects owned by the owner outside the schema go unnoticed", INSTALL, "WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", "WHERE false AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", 1],
   ["deployment: functions owned by the owner outside the schema go unnoticed", INSTALL, "WHERE p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", "WHERE false AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", 1],
+  ["D6: a client that died while idle ('not queryable') is returned as a raw driver error", STORE, "|socket hang up|not queryable/i", "|socket hang up/i", 1],
+  ["D6: FATAL before COMMIT is taken for a definite refusal", STORE, "!CONNECTION_LOST(err.code) && !terminal) {", "!CONNECTION_LOST(err.code)) {", 1],
+  ["deployment: a database-wide synchronous_commit weaker than on goes unnoticed", INSTALL, "(cfg LIKE 'synchronous\\\\_commit=%' AND cfg NOT IN", "(false AND cfg NOT IN", 1],
+  ["deployment: session_replication_role set by the server goes unnoticed", INSTALL, "current_setting('session_replication_role') AS v\"))[0]?.v !== \"origin\"", "current_setting('session_replication_role') AS v\"))[0]?.v !== \"nothing\"", 1],
   ["deployment: database-wide settings go unnoticed", INSTALL, "WHERE s.setrole = 0 AND (s.setdatabase = 0", "WHERE false AND s.setrole = 0 AND (s.setdatabase = 0", 1],
   ["deployment: a parameter grant on session_replication_role goes unnoticed", INSTALL, "if ((await q<{ ok: boolean }>(\"SELECT has_parameter_privilege($1, $2, 'SET') AS ok\", [who, param]))[0]?.ok &&", "if (false &&", 1],
   // ---- audit and installation (reference derived from the build)

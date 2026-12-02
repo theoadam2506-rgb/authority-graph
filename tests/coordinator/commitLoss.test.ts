@@ -206,6 +206,8 @@ d("a connection lost during a coordinator write", () => {
     expect(typed.code).toBe("CONNECTION_LOST");
     expect(typed.cause).toBe(raw);
     expect((classify(Object.assign(new DatabaseError("terminating connection due to administrator command", 0, "error"), { code: "57P01", severity: "FATAL" }), false) as CoordinatorError).code).toBe("CONNECTION_LOST");
+    expect((classify(new Error("Client has encountered a connection error and is not queryable"), false) as CoordinatorError).code, "a client that died while idle").toBe("CONNECTION_LOST");
+    for (const code of ["57P05", "25P03", "XX000"]) expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity: "FATAL" }), false) as CoordinatorError).code, `FATAL ${code} before COMMIT: nothing was committed`).toBe("CONNECTION_LOST");
     const bug = new TypeError("a bug of the caller");
     expect(classify(bug, false)).toBe(bug);
     // D4: FATAL and PANIC after COMMIT was sent say nothing about durability, whatever their SQLSTATE; the same SQLSTATE at severity ERROR is a definite answer
@@ -250,7 +252,7 @@ d("a connection lost during a coordinator write", () => {
     const spy = (pool: Pool): Pool => new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); const base = c.listenerCount("error"); const orig = c.release.bind(c); (c as any).release = (e?: unknown) => { listenersAfter = c.listenerCount("error") - base; return orig(e as never); }; return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/lock_timeout/.test(text)) seen.push(text); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
     const store = h.newStore((pool, family) => (family === "requester" ? spy(pool) : pool));
     await store.createRun({ runId: `l${++n}`, requestedBy: REQUESTER });
-    expect(seen).toEqual(["DISCARD TEMP; SET LOCAL lock_timeout = 5000; SET LOCAL statement_timeout = 15000; SET LOCAL idle_in_transaction_session_timeout = 30000; SET LOCAL synchronous_commit = on; SELECT pg_catalog.current_setting('synchronous_commit') AS sc"]);
+    expect(seen).toEqual(["DISCARD TEMP; SET LOCAL lock_timeout = 5000; SET LOCAL statement_timeout = 15000; SET LOCAL idle_in_transaction_session_timeout = 30000; SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN pg_catalog.current_setting('synchronous_commit') = 'remote_apply' THEN 'remote_apply' ELSE 'on' END, true) AS sc"]);
     expect(listenersAfter, "the error listener that watches the client is removed when the call ends").toBe(0);
   });
 

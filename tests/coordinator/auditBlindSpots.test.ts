@@ -106,6 +106,9 @@ d("audit blind spots (cold review, third revision)", () => {
         expect(await audit(x, sp), name).toMatch(new RegExp(`database-wide or cluster-wide setting.*${expected.source}`));
         await admin.query(`ALTER DATABASE ${scratch} RESET ${name}`);
       }
+      await admin.query(`ALTER DATABASE ${scratch} SET synchronous_commit = remote_apply`);
+      expect(await audit(x, sp), "a STRONGER durability setting is not a violation").toBe("");
+      await admin.query(`ALTER DATABASE ${scratch} RESET synchronous_commit`);
       expect(await audit(x, sp)).toBe("");
     } finally { await sp.end().catch(() => undefined); await admin.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`).catch(() => undefined); }
   });
@@ -208,14 +211,20 @@ d("the lease at COMMIT is a best-effort check, and the temp-object shadowing is 
     expect((await h.store.listOutboxByStatus("RESOLVED_NOT_DELIVERED", 1000)).map((e) => e.eventId)).toContain(lateEv);
   });
 
-  it("D2 (static): no variable declaration or cast in any function body names a built-in type without the pg_catalog qualification", async () => {
-    const rows = (await h.owner.query(`SELECT p.proname, p.prosrc FROM pg_proc p WHERE p.pronamespace = $1::regnamespace AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'plpgsql')`, [h.schema])).rows as { proname: string; prosrc: string }[];
+  it("D2 (static): no variable declaration or cast in any function body (plpgsql or SQL) names a built-in type without the pg_catalog qualification; the scanner itself is checked on forms a naive one misses", async () => {
+    const types = "text|record|int2|int4|int8|bool|jsonb|json|timestamptz|timestamp|date|interval|bytea|numeric|uuid|varchar|bigint|integer|boolean|smallint|oid|name|regclass|regtype|float8";
+    const scan = (src: string): string[] => {
+      const code = src.replace(/--[^\n]*/g, "").replace(/'(?:[^']|'')*'/g, "''").toLowerCase();
+      return [
+        ...[...code.matchAll(new RegExp(`^\\s*[a-z_][a-z0-9_]*\\s+(?:constant\\s+)?(?:${types})\\s*(?:\\[\\s*\\])?\\s*(?:not\\s+null\\s*)?(?:default\\b|:=|;)`, "gm"))].map((m) => m[0].trim()),
+        ...[...code.matchAll(new RegExp(`::\\s*(?:${types})\\b`, "g"))].map((m) => m[0]),
+        ...[...code.matchAll(new RegExp(`cast\\s*\\([^)]*\\bas\\s+(?:${types})\\b`, "g"))].map((m) => m[0]),
+      ];
+    };
+    for (const naive of ["x text[];", "x TEXT;", "x text NOT NULL := 1;", "x CONSTANT text := 1;", "x text DEFAULT 1;", "x interval;", "x json;", "y := z:: text;", "y := CAST(z AS text);", "y := z::INT4;"]) expect(scan(naive), `the scanner must see: ${naive}`).not.toEqual([]);
+    for (const fine of ["x pg_catalog.text;", "y := z::pg_catalog.text;", "r ${S}.runs%ROWTYPE;", "y := CAST(z AS pg_catalog.text);"]) expect(scan(fine), `the scanner must accept: ${fine}`).toEqual([]);
+    const rows = (await h.owner.query(`SELECT p.proname, p.prosrc FROM pg_proc p WHERE p.pronamespace = $1::regnamespace AND p.prolang IN (SELECT oid FROM pg_language WHERE lanname IN ('plpgsql', 'sql'))`, [h.schema])).rows as { proname: string; prosrc: string }[];
     expect(rows.length).toBeGreaterThan(20);
-    const types = "text|record|int2|int4|int8|bool|jsonb|timestamptz|bytea|numeric|uuid|varchar|bigint|integer|boolean|smallint";
-    for (const { proname, prosrc } of rows) {
-      const code = prosrc.replace(/--[^\n]*/g, "").replace(/'(?:[^']|'')*'/g, "''");
-      const bad = [...code.matchAll(new RegExp(`(?:^|[\\s(,])(?<!pg_catalog\\.)(?:[a-z_][a-z0-9_]*\\s+(${types})\\s*(?:;|:=)|::(${types})\\b)`, "gm"))].map((m) => m[0].trim());
-      expect(bad, `function ${proname}`).toEqual([]);
-    }
+    for (const { proname, prosrc } of rows) expect(scan(prosrc), `function ${proname}`).toEqual([]);
   });
 });

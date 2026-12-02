@@ -202,7 +202,7 @@ export class CoordinatorStore {
     const ms = (v: number | undefined, d: number): number => { const n = v ?? d; if (!Number.isInteger(n) || n < 1 || n > 600_000) throw new Error("timeouts must be integers between 1 and 600000 ms"); return n; };
     this.callTimeoutMs = ms(t.callTimeoutMs, 30_000);
     // DISCARD TEMP first: a session that was handed a temporary table named like a type (any role may create one) must not be able to break the functions for the next caller of the same connection.
-    this.settings = `DISCARD TEMP; SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}; SET LOCAL synchronous_commit = on; SELECT pg_catalog.current_setting('synchronous_commit') AS sc`;
+    this.settings = `DISCARD TEMP; SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}; SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN pg_catalog.current_setting('synchronous_commit') = 'remote_apply' THEN 'remote_apply' ELSE 'on' END, true) AS sc`;
   }
 
   // ---- reads (reader role; no lock, one statement each) --------------------------------------------------------------------------------------------------------
@@ -415,7 +415,7 @@ export class CoordinatorStore {
         const applied = await c.query(this.settings);
         // The durability a COMMIT acknowledgement claims is verified, not assumed: a session that does not run with synchronous_commit = on must not acknowledge facts (an attempt, a decision) that a crash could take back.
         const last = Array.isArray(applied) ? applied[applied.length - 1] : applied;
-        if (last?.rows?.[0]?.sc !== "on") throw new CoordinatorError("STORAGE_REJECTED", "synchronous_commit is not in effect for this transaction: refusing to proceed");
+        if (last?.rows?.[0]?.sc !== "on" && last?.rows?.[0]?.sc !== "remote_apply") throw new CoordinatorError("STORAGE_REJECTED", "synchronous_commit is not in effect for this transaction: refusing to proceed");
         const result = await work(c);
         commitSent = true;
         await c.query("COMMIT");
@@ -481,9 +481,9 @@ const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code
  */
 export function classify(err: unknown, commitSent: boolean): unknown {
   if (err instanceof CoordinatorError) return err;
-  // FATAL and PANIC end the session or the server, possibly in the middle of the commit's WAL flush: after COMMIT was sent they say nothing about durability, whatever their SQLSTATE.
+  // FATAL and PANIC end the session or the server, possibly in the middle of the commit's WAL flush: after COMMIT was sent they say nothing about durability (COMMIT_UNCERTAIN); before it, nothing was committed (CONNECTION_LOST). Whatever their SQLSTATE.
   const terminal = err instanceof DatabaseError && (err.severity === "FATAL" || err.severity === "PANIC");
-  if (err instanceof DatabaseError && typeof err.code === "string" && !CONNECTION_LOST(err.code) && !(terminal && commitSent)) {
+  if (err instanceof DatabaseError && typeof err.code === "string" && !CONNECTION_LOST(err.code) && !terminal) {
     if (err.code === "CR001") {
       const code = err.detail as CoordinatorErrorCode | undefined;
       return code !== undefined && DOMAIN_CODES.has(code) ? new CoordinatorError(code, err.message, { cause: err }) : new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
@@ -500,5 +500,5 @@ export function classify(err: unknown, commitSent: boolean): unknown {
 function isTransportError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const code = (err as { code?: unknown }).code;
-  return (typeof code === "string" && /^E[A-Z0-9]+$/.test(code)) || /connection terminated|connection.*(closed|ended)|socket hang up/i.test(err.message);
+  return (typeof code === "string" && /^E[A-Z0-9]+$/.test(code)) || /connection terminated|connection.*(closed|ended)|socket hang up|not queryable/i.test(err.message);
 }
