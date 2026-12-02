@@ -156,7 +156,7 @@ is opaque JSON supplied by whoever held the claim. `RUN_APPROVED_DECIDED` means 
 7. note that a revoke-then-re-approve cycle keeps the same claim and epoch (the claim is not invalidated, only made unusable while the run is not APPROVED): a worker told to stop by a failed renewal can resume after re-approval.
 Nothing in this PR performs, schedules or authorizes an effect: the module itself calls no network, process or file API (its only I/O is through the database pools its caller hands it).
 
-## Tests (PostgreSQL 16; all in the `PostgreSQL 16` CI job; guard floor 154 → 409)
+## Tests (PostgreSQL 16; all in the `PostgreSQL 16` CI job; guard floor 154 → 410)
 
 | File (tests) | What it pins |
 |---|---|
@@ -169,7 +169,7 @@ Nothing in this PR performs, schedules or authorizes an effect: the module itsel
 | `deliveryStates.test.ts` (9) | the delivery state machine, UNCERTAIN never CANCELLED or PENDING, operator closure with evidence, append-only history, privileges of the dispatcher and operator roles |
 | `deadlines.test.ts` (7) | a TCP proxy that swallows server answers: local expiry before COMMIT, COMMIT without answer, exhausted pool, a hanging ROLLBACK, bounded reads, no leaked connection, timer or open transaction |
 | `auditBlindSpots.test.ts` (12) | blind spots found by the cold review: the owner's default privileges, sequence parameters, collations and statistics targets, UNLOGGED tables, objects of other kinds in the schema; the COMMIT-time lease check |
-| `killers.test.ts` (19) | behaviours that surviving mutants showed to be unpinned: attempt and signal ordering under uncommitted locks (both directions), the three budget classes, saturation asymmetry, decision-id reuse, raw SQL input checks, client input checks, strict JSON read-once, replay after a late signal |
+| `killers.test.ts` (20) | behaviours that surviving mutants showed to be unpinned: attempt and signal ordering under uncommitted locks (both directions), the three budget classes, saturation asymmetry, decision-id reuse, raw SQL input checks, client input checks, strict JSON read-once, replay after a late signal |
 | `schemaGuards.test.ts` (16) | the second layer (triggers, constraints) with raw SQL as the administrator |
 | `transitions.test.ts` (30) | policy end to end, B2/B3/B4 (incl. exact bounds 1000/100 and late events), action binding, forbidden transitions, version control, idempotency, strict identifiers and strict JSON, error messages |
 | `fencing.test.ts` (13) | epochs, stale workers, expired/released claims, shared worker ids, never-shorten renewals, 12 concurrent claimers, renewal-vs-takeover races |

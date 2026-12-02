@@ -283,4 +283,13 @@ d("behaviours that were not pinned", () => {
       expect((await h.owner.query("SELECT count(*)::int n FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole, unnest(s.setconfig) c WHERE r.rolname = $1 AND c = 'synchronous_commit=off'", [h.roles.requester])).rows[0].n, "the role really is configured with off").toBe(1);
     } finally { await h.owner.query(`ALTER ROLE ${h.roles.requester} RESET synchronous_commit`); }
   });
+
+  it("D5 (verification): if the session does NOT report synchronous_commit on/remote_apply after the store asked for it, the call is refused before any work is done", async () => {
+    const pool = h.pools.requester;
+    const lying = new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); const q = c.query.bind(c); (c as any).query = async (...a: any[]) => { const res = await (q as any)(...a); const last = Array.isArray(res) ? res[res.length - 1] : res; if (last?.rows?.[0]?.sc !== undefined) last.rows[0].sc = "off"; return res; }; return c; }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as typeof pool;
+    const store = h.newStore((p, family) => (family === "requester" ? lying : p));
+    const runId = `k${++n}`;
+    expect(await code(store.createRun({ runId, requestedBy: REQUESTER }))).toBe("STORAGE_REJECTED");
+    expect(await h.store.getRun(runId), "nothing was written").toBeUndefined();
+  });
 });
