@@ -18,7 +18,7 @@ import type { DecisionKind, Disposition, RunState, Sensitivity } from "./policy.
 export type CoordinatorErrorCode =
   | "INVALID_INPUT" | "RUN_NOT_FOUND" | "RUN_EXISTS" | "NOT_REQUESTER" | "ILLEGAL_TRANSITION" | "POLICY_MISMATCH" | "VERSION_CONFLICT" | "NOT_CLAIMABLE" | "CLAIM_HELD"
   | "STALE_FENCING" | "CLAIM_EXPIRED" | "DECISION_ID_REUSED" | "DECISION_LIMIT" | "PAYLOAD_MISMATCH" | "ACTION_MISMATCH" | "BLOCKED_BY_LATE_SIGNAL" | "ISOLATION_LEVEL" | "UNCERTAIN_EVENT" | "NOT_PENDING" | "ATTEMPTED_EVENT" | "EVENT_NOT_FOUND" | "NO_ATTEMPT"
-  | "LOCK_TIMEOUT" | "STATEMENT_TIMEOUT" | "CLIENT_TIMEOUT" | "STORAGE_REJECTED" | "COMMIT_UNCERTAIN";
+  | "LOCK_TIMEOUT" | "STATEMENT_TIMEOUT" | "CLIENT_TIMEOUT" | "STORAGE_REJECTED" | "COMMIT_UNCERTAIN" | "CONNECTION_LOST";
 
 /** Messages are deliberately generic: no identifier, holder or epoch of another party is ever put in an error message (it may be forwarded to a client). The raw database error stays in `cause`. */
 export class CoordinatorError extends Error {
@@ -202,7 +202,7 @@ export class CoordinatorStore {
     const ms = (v: number | undefined, d: number): number => { const n = v ?? d; if (!Number.isInteger(n) || n < 1 || n > 600_000) throw new Error("timeouts must be integers between 1 and 600000 ms"); return n; };
     this.callTimeoutMs = ms(t.callTimeoutMs, 30_000);
     // DISCARD TEMP first: a session that was handed a temporary table named like a type (any role may create one) must not be able to break the functions for the next caller of the same connection.
-    this.settings = `DISCARD TEMP; SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}`;
+    this.settings = `DISCARD TEMP; SET LOCAL lock_timeout = ${ms(t.lockTimeoutMs, 5_000)}; SET LOCAL statement_timeout = ${ms(t.statementTimeoutMs, 15_000)}; SET LOCAL idle_in_transaction_session_timeout = ${ms(t.idleInTransactionTimeoutMs, 30_000)}; SET LOCAL synchronous_commit = on; SELECT pg_catalog.current_setting('synchronous_commit') AS sc`;
   }
 
   // ---- reads (reader role; no lock, one statement each) --------------------------------------------------------------------------------------------------------
@@ -350,7 +350,7 @@ export class CoordinatorStore {
     const row = await this.call<{ outbox_mark_dispatched: boolean }>("dispatcher", `SELECT ${this.S}.outbox_mark_dispatched($1, $2, $3) AS outbox_mark_dispatched`, [str(eventId, "eventId"), str(by.actor ?? "dispatcher", "actor"), by.note ?? null]);
     return { replay: row.outbox_mark_dispatched };
   }
-  /** Withdraws an event BEFORE any attempt (provably never delivered). An event that was attempted can only become UNCERTAIN. */
+  /** Withdraws an event while no attempt is recorded (a statement about the database's records, not proof that nothing was delivered). An event that was attempted can only become UNCERTAIN. */
   async cancelOutboxEvent(eventId: string, by: { actor?: string; reason: string }): Promise<{ replay: boolean }> {
     const row = await this.call<{ outbox_cancel: boolean }>("dispatcher", `SELECT ${this.S}.outbox_cancel($1, $2, $3) AS outbox_cancel`, [str(eventId, "eventId"), str(by.actor ?? "dispatcher", "actor"), by.reason]);
     return { replay: row.outbox_cancel };
@@ -404,7 +404,7 @@ export class CoordinatorStore {
     });
     deadline.catch(() => undefined);
     const acquiring = this.pools[family].connect();
-    acquiring.then((c) => { if (timedOut) c.release(true); }, () => undefined); // a connection that arrives after the deadline is destroyed, not leaked
+    acquiring.then((c) => { if (timedOut) c.release(); }, () => undefined); // a connection that arrives after the deadline was NEVER used by this call: it goes back to the pool intact (destroying it would make every expired waiter cost a reconnection)
     try {
       client = await Promise.race([acquiring, deadline]);
       watch = watchClient(client);
@@ -412,7 +412,10 @@ export class CoordinatorStore {
       const body = (async (): Promise<T> => {
         if (!transaction) return work(c);
         await beginReadCommitted(c);
-        await c.query(this.settings);
+        const applied = await c.query(this.settings);
+        // The durability a COMMIT acknowledgement claims is verified, not assumed: a session that does not run with synchronous_commit = on must not acknowledge facts (an attempt, a decision) that a crash could take back.
+        const last = Array.isArray(applied) ? applied[applied.length - 1] : applied;
+        if (last?.rows?.[0]?.sc !== "on") throw new CoordinatorError("STORAGE_REJECTED", "synchronous_commit is not in effect for this transaction: refusing to proceed");
         const result = await work(c);
         commitSent = true;
         await c.query("COMMIT");
@@ -478,7 +481,9 @@ const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code
  */
 export function classify(err: unknown, commitSent: boolean): unknown {
   if (err instanceof CoordinatorError) return err;
-  if (err instanceof DatabaseError && typeof err.code === "string" && !CONNECTION_LOST(err.code)) {
+  // FATAL and PANIC end the session or the server, possibly in the middle of the commit's WAL flush: after COMMIT was sent they say nothing about durability, whatever their SQLSTATE.
+  const terminal = err instanceof DatabaseError && (err.severity === "FATAL" || err.severity === "PANIC");
+  if (err instanceof DatabaseError && typeof err.code === "string" && !CONNECTION_LOST(err.code) && !(terminal && commitSent)) {
     if (err.code === "CR001") {
       const code = err.detail as CoordinatorErrorCode | undefined;
       return code !== undefined && DOMAIN_CODES.has(code) ? new CoordinatorError(code, err.message, { cause: err }) : new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
@@ -488,5 +493,12 @@ export function classify(err: unknown, commitSent: boolean): unknown {
     return new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
   }
   if (commitSent) return new CoordinatorError("COMMIT_UNCERTAIN", "the connection was lost after COMMIT was sent: the write may or may not be durable; retry (every operation is retry-safe)", { cause: err });
+  // Before COMMIT was sent nothing was committed: a lost connection is a typed, retryable "not committed" answer, not a raw driver error.
+  if (terminal || (err instanceof DatabaseError && typeof err.code === "string") || isTransportError(err)) return new CoordinatorError("CONNECTION_LOST", "the connection was lost before COMMIT was sent: nothing was committed; retry", { cause: err });
   return err;
+}
+function isTransportError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  return (typeof code === "string" && /^E[A-Z0-9]+$/.test(code)) || /connection terminated|connection.*(closed|ended)|socket hang up/i.test(err.message);
 }

@@ -200,9 +200,19 @@ d("a connection lost during a coordinator write", () => {
     for (const code of ["EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNABORTED", "EAI_AGAIN"]) expect((classify(Object.assign(new Error("transport"), { code }), true) as CoordinatorError).code, code).toBe("COMMIT_UNCERTAIN");
     expect((classify(Object.assign(new Error("a look-alike"), { code: "40001", severity: "ERROR" }), true) as CoordinatorError).code).toBe("COMMIT_UNCERTAIN"); // not built by the driver: not an answer
     expect((classify(new Error("Connection terminated unexpectedly"), true) as CoordinatorError).code).toBe("COMMIT_UNCERTAIN");
-    // before COMMIT, a transport error is passed through as it is
+    // before COMMIT, nothing was committed: a transport error and a connection-class server error are a TYPED, retryable "not committed" answer (never a raw driver error); a plain bug passes through unchanged
     const raw = Object.assign(new Error("transport"), { code: "EPIPE" });
-    expect(classify(raw, false)).toBe(raw);
+    const typed = classify(raw, false) as CoordinatorError;
+    expect(typed.code).toBe("CONNECTION_LOST");
+    expect(typed.cause).toBe(raw);
+    expect((classify(Object.assign(new DatabaseError("terminating connection due to administrator command", 0, "error"), { code: "57P01", severity: "FATAL" }), false) as CoordinatorError).code).toBe("CONNECTION_LOST");
+    const bug = new TypeError("a bug of the caller");
+    expect(classify(bug, false)).toBe(bug);
+    // D4: FATAL and PANIC after COMMIT was sent say nothing about durability, whatever their SQLSTATE; the same SQLSTATE at severity ERROR is a definite answer
+    for (const [code, severity] of [["58030", "PANIC"], ["53100", "PANIC"], ["XX000", "FATAL"], ["25P03", "FATAL"], ["57P05", "FATAL"]] as const) {
+      expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity }), true) as CoordinatorError).code, `${severity} ${code}`).toBe("COMMIT_UNCERTAIN");
+    }
+    expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "23505", severity: "ERROR" }), true) as CoordinatorError).code).toBe("STORAGE_REJECTED");
   });
 
   it("a NON-database failure after a write (a bug in the caller's own code path) rolls the whole transaction back: nothing is committed", async () => {
@@ -240,7 +250,7 @@ d("a connection lost during a coordinator write", () => {
     const spy = (pool: Pool): Pool => new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); const base = c.listenerCount("error"); const orig = c.release.bind(c); (c as any).release = (e?: unknown) => { listenersAfter = c.listenerCount("error") - base; return orig(e as never); }; return new Proxy(c, { get(ct, cp, cr) { if (cp === "query") return (...a: any[]) => { const text = String(typeof a[0] === "string" ? a[0] : a[0]?.text); if (/lock_timeout/.test(text)) seen.push(text); return (ct.query as any)(...a); }; const v = Reflect.get(ct, cp, cr); return typeof v === "function" ? v.bind(ct) : v; } }); }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as Pool;
     const store = h.newStore((pool, family) => (family === "requester" ? spy(pool) : pool));
     await store.createRun({ runId: `l${++n}`, requestedBy: REQUESTER });
-    expect(seen).toEqual(["DISCARD TEMP; SET LOCAL lock_timeout = 5000; SET LOCAL statement_timeout = 15000; SET LOCAL idle_in_transaction_session_timeout = 30000"]);
+    expect(seen).toEqual(["DISCARD TEMP; SET LOCAL lock_timeout = 5000; SET LOCAL statement_timeout = 15000; SET LOCAL idle_in_transaction_session_timeout = 30000; SET LOCAL synchronous_commit = on; SELECT pg_catalog.current_setting('synchronous_commit') AS sc"]);
     expect(listenersAfter, "the error listener that watches the client is removed when the call ends").toBe(0);
   });
 

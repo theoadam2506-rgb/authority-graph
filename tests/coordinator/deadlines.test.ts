@@ -93,9 +93,25 @@ d("client deadline", () => {
       const err = await store.createRun({ runId: `dl${++n}`, requestedBy: REQUESTER }).catch((e: unknown) => e);
       expect((err as CoordinatorError).code).toBe("CLIENT_TIMEOUT");
       expect(Date.now() - t0).toBeLessThan(2_500);
-      held.release(); // the queued connect() now resolves for the call that already gave up: it must destroy that client
-      await eventually(async () => pool.totalCount === 0 && pool.waitingCount === 0, "the late connection was destroyed");
+      held.release(); // the queued connect() now resolves for the call that already gave up: that connection was NEVER used by it, so it goes back to the pool intact
+      await eventually(async () => pool.totalCount === 1 && pool.idleCount === 1 && pool.waitingCount === 0, "the late connection went back to the pool, unused and not leaked");
       expect((await store.createRun({ runId: `dl${++n}`, requestedBy: REQUESTER })).created).toBe(true); // and the pool works again
+    } finally { await px.close(); }
+  }, 30_000);
+
+  it("D7: expired waiters do not cost reconnections: 30 calls that gave up while the only connection was held are served by that SAME connection afterwards (no connection is created or destroyed on their account)", async () => {
+    const px = await proxy(undefined);
+    try {
+      const { store, pool } = viaProxy(px, "reader", 300, 1);
+      let created = 0;
+      pool.on("connect", () => { created++; });
+      const held = await pool.connect();
+      const errs = await Promise.all(Array.from({ length: 30 }, () => store.getRun("no-such-run").catch((e: unknown) => e)));
+      expect(errs.every((e) => (e as CoordinatorError).code === "CLIENT_TIMEOUT")).toBe(true);
+      held.release();
+      await eventually(async () => pool.waitingCount === 0 && pool.idleCount === 1, "the dead waiters were drained");
+      expect(created, "only the connection that was held was ever created").toBe(1);
+      expect(await store.getRun("no-such-run")).toBeUndefined(); // a live call works at once
     } finally { await px.close(); }
   }, 30_000);
 

@@ -131,7 +131,7 @@ CREATE TABLE ${S}.outbox (
   run_id text NOT NULL REFERENCES ${S}.runs (run_id),
   kind text NOT NULL CHECK (kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED','RUN_LATE_REFUSAL','RUN_LATE_REVOCATION')),
   payload jsonb NOT NULL,
-  -- PENDING: not delivered, maybe attempted. DISPATCHED: delivered (confirmed). CANCELLED: withdrawn BEFORE any attempt (so provably never delivered). UNCERTAIN: attempted, outcome unknown — it can only become
+  -- PENDING: not delivered, maybe attempted. DISPATCHED: delivered (confirmed). CANCELLED: withdrawn when NO attempt had been recorded (a dispatcher that acted without recording an attempt first is outside what the database can know). UNCERTAIN: attempted, outcome unknown — it can only become
   -- DISPATCHED or, through an audited operator resolution, RESOLVED_NOT_DELIVERED; it can NEVER become CANCELLED or PENDING (an uncertain delivery is never turned into a guaranteed absence).
   status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','DISPATCHED','CANCELLED','UNCERTAIN','RESOLVED_NOT_DELIVERED')),
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -393,10 +393,10 @@ DECLARE
   have pg_catalog.text;
 BEGIN
   IF TG_TABLE_NAME = 'runs' THEN
-    -- A decision takes effect at COMMIT, not at the call: a worker that held its transaction open past its lease (nothing stops it: it holds the run lock, so nobody could take over) is refused here.
+    -- Best-effort re-check of the lease when the deferred trigger fires (normally at COMMIT): it stops a CARELESS worker that kept its transaction open past its lease. It is NOT a guarantee against a hostile one: any session may run SET CONSTRAINTS ... IMMEDIATE, which fires this trigger early, while the lease is still live.
     IF TG_OP = 'UPDATE' AND NEW.state = 'DECIDED' AND OLD.state <> 'DECIDED' AND NOT EXISTS (
          SELECT 1 FROM ${S}.claims c WHERE c.run_id = NEW.run_id AND c.fencing_epoch = NEW.decided_fencing_epoch AND NOT c.released AND c.lease_expires_at > clock_timestamp()) THEN
-      RAISE EXCEPTION 'coordinator: the lease of run % expired before its decision was committed', NEW.run_id USING ERRCODE = 'P0001';
+      RAISE EXCEPTION 'the claim expired or was released before the decision was committed (run %)', NEW.run_id USING ERRCODE = 'CR001', DETAIL = 'CLAIM_EXPIRED';
     END IF;
     SELECT x.run_id, x.state INTO r FROM ${S}.runs x WHERE x.run_id = NEW.run_id;
     SELECT o.kind INTO have FROM ${S}.outbox o WHERE o.run_id = NEW.run_id AND o.kind IN ('RUN_APPROVED_DECIDED','RUN_REJECTED');
@@ -773,8 +773,8 @@ CREATE FUNCTION ${S}.outbox_record_attempt(p_event text) RETURNS pg_catalog.int4
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   n pg_catalog.int4;
-  o record;
-  r record;
+  o pg_catalog.record;
+  r pg_catalog.record;
 BEGIN
   PERFORM ${S}.require_read_committed();
   SELECT x.run_id, x.kind, x.status, x.attempts INTO o FROM ${S}.outbox x WHERE x.event_id = p_event;
@@ -812,7 +812,7 @@ BEGIN
 END
 $f$;
 
--- Withdraws an event BEFORE any attempt (so it was provably never delivered), e.g. a contested decision that the dispatcher will not act on.
+-- Withdraws an event while NO attempt is recorded (the database cannot know about a dispatcher that acted without recording one), e.g. a contested decision that the dispatcher will not act on.
 CREATE FUNCTION ${S}.outbox_cancel(p_event text, p_actor text, p_reason text) RETURNS pg_catalog.bool
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
@@ -856,7 +856,7 @@ CREATE FUNCTION ${S}.outbox_resolve_uncertain(p_event text, p_resolution text, p
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$
 DECLARE
   o ${S}.outbox%ROWTYPE;
-  v_to text;
+  v_to pg_catalog.text;
 BEGIN
   PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_actor(p_actor, 'actor id');

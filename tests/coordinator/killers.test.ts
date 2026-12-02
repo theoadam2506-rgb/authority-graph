@@ -245,4 +245,42 @@ d("behaviours that were not pinned", () => {
     expect((err as CoordinatorError).code).toBe("INVALID_INPUT");
     expect((err as Error).message).toMatch(/cycle/);
   });
+
+  it("D6: a connection killed BEFORE COMMIT (administrator termination while the call waits for a lock) is a typed CONNECTION_LOST, 'nothing was committed', and the run is untouched", async () => {
+    const r = `k${++n}`;
+    await awaitingRun(h, r);
+    const holder = await h.owner.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT 1 FROM ${h.schema}.runs WHERE run_id = $1 FOR UPDATE`, [r]);
+      const call = code(h.store.recordDecision({ runId: r, decisionId: "d", kind: "APPROVE", reviewerId: "alice" }));
+      await waitForLockWait(h.roles.reviewer);
+      await h.owner.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND wait_event_type = 'Lock'", [h.roles.reviewer]);
+      expect(await call).toBe("CONNECTION_LOST");
+    } finally { await holder.query("ROLLBACK").catch(() => undefined); holder.release(); }
+    expect((await h.store.getRun(r))?.state).toBe("AWAITING_APPROVAL");
+  });
+
+  it("D8: attempts only advance while an event is PENDING (raw SQL as the owner cannot bump them on an UNCERTAIN, DISPATCHED or resolved event)", async () => {
+    const { ev } = await decided();
+    await h.store.recordOutboxAttempt(ev);
+    await h.store.markOutboxUncertain(ev, { reason: "no answer from the provider" });
+    const bump = (): Promise<string> => h.owner.query(`UPDATE ${h.schema}.outbox SET attempts = attempts + 1 WHERE event_id = $1`, [ev]).then(() => "ok", (e: Error) => e.message);
+    expect(await bump()).toMatch(/attempts only advance while an event is PENDING/);
+    await h.store.markOutboxDispatched(ev, { note: "confirmed by the provider's own log" });
+    expect(await bump()).toMatch(/attempts only advance while an event is PENDING|stays dispatched/);
+  });
+
+  it("D5: the store runs every transaction with synchronous_commit = on, whatever the database or the role says (a role configured with 'off' still gets 'on' inside a call)", async () => {
+    const seen: string[] = [];
+    await h.owner.query(`ALTER ROLE ${h.roles.requester} SET synchronous_commit = off`);
+    try {
+      const pool = h.pools.requester;
+      const spyPool = new Proxy(pool, { get(t, p, r) { if (p === "connect") return async () => { const c = await t.connect(); const q = c.query.bind(c); (c as any).query = async (...a: any[]) => { const res = await (q as any)(...a); const last = Array.isArray(res) ? res[res.length - 1] : res; if (last?.rows?.[0]?.sc !== undefined) seen.push(last.rows[0].sc); return res; }; return c; }; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; } }) as typeof pool;
+      const store = h.newStore((p, family) => (family === "requester" ? spyPool : p));
+      await store.createRun({ runId: `k${++n}`, requestedBy: REQUESTER });
+      expect(seen).toEqual(["on"]);
+      expect((await h.owner.query("SELECT count(*)::int n FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole, unnest(s.setconfig) c WHERE r.rolname = $1 AND c = 'synchronous_commit=off'", [h.roles.requester])).rows[0].n, "the role really is configured with off").toBe(1);
+    } finally { await h.owner.query(`ALTER ROLE ${h.roles.requester} RESET synchronous_commit`); }
+  });
 });

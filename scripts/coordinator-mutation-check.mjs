@@ -16,7 +16,7 @@ const SIGN = "SECURITY DEFINER SET search_path = '' AS $f$";
 /** [name, file, from, to, expected occurrences] */
 const MUTANTS = [
   // ---- the store: error classification, transactions, timeouts, deadlines, strict JSON
-  ["B5: any 5-character `code` (EPIPE, ECONNRESET...) is taken for a server answer", STORE, "if (err instanceof DatabaseError && typeof err.code === \"string\" && !CONNECTION_LOST(err.code)) {", "if (typeof (err as { code?: unknown }).code === \"string\" && !CONNECTION_LOST((err as { code: string }).code)) {", 1],
+  ["B5: any 5-character `code` (EPIPE, ECONNRESET...) is taken for a server answer", STORE, "if (err instanceof DatabaseError && typeof err.code === \"string\" && !CONNECTION_LOST(err.code) && !(terminal && commitSent)) {", "if (typeof (err as { code?: unknown }).code === \"string\" && !CONNECTION_LOST((err as { code: string }).code) && !(terminal && commitSent)) {", 1],
   ["B5: a lost COMMIT answer is reported as a plain error, not as uncertain", STORE, "  if (commitSent) return new CoordinatorError(\"COMMIT_UNCERTAIN\"", "  if (false as boolean) return new CoordinatorError(\"COMMIT_UNCERTAIN\"", 1],
   ["B5: a connection-class SQLSTATE (08xxx, 57P01-03) is reported as a refusal by the database", STORE, "const CONNECTION_LOST = (code: string): boolean => code.startsWith(\"08\") || code === \"57P01\" || code === \"57P02\" || code === \"57P03\";", "const CONNECTION_LOST = (_code: string): boolean => false;", 1],
   ["temporary objects are not discarded before a call", STORE, "this.settings = `DISCARD TEMP; SET LOCAL lock_timeout =", "this.settings = `SET LOCAL lock_timeout =", 1],
@@ -113,14 +113,13 @@ const MUTANTS = [
   ["install: an existing schema is adopted without audit", INSTALL, "    if (violations.length > 0) throw new CoordinatorInstallError(", "    if (false as boolean) throw new CoordinatorInstallError(", 1],
   ["install: a superuser is accepted as an application role", INSTALL, "      if (r.rows[0].rolsuper) throw new CoordinatorInstallError(", "      if (false as boolean) throw new CoordinatorInstallError(", 1],
   // ---- store: transactions, deadlines, strict JSON (third revision)
-  ["a transaction opens a bare BEGIN instead of explicit READ COMMITTED", STORE, "        await beginReadCommitted(c);\n        await c.query(this.settings);", "        await c.query(\"BEGIN\");\n        await c.query(this.settings);", 1],
+  ["a transaction opens a bare BEGIN instead of explicit READ COMMITTED", STORE, "        await beginReadCommitted(c);\n        const applied = await c.query(this.settings);", "        await c.query(\"BEGIN\");\n        const applied = await c.query(this.settings);", 1],
   ["a failure commits instead of rolling back", STORE, "        const rolledBack = await Promise.race([safeRollback(client), deadline.then(() => false, () => false)]);", "        await client.query(\"COMMIT\").catch(() => undefined); const rolledBack = true;", 1],
   ["a broken connection goes back to the pool (it is released instead of destroyed)", STORE, "client.release(destroy || watch?.broken() ? true : undefined);", "client.release();", 1],
   ["a failed or hanging rollback does not destroy the client", STORE, "        destroy = !rolledBack;", "        destroy = false;", 1],
   ["the rollback is not bounded by the deadline (a hanging ROLLBACK hangs the caller)", STORE, "Promise.race([safeRollback(client), deadline.then(() => false, () => false)])", "safeRollback(client)", 1],
   ["the error listener of a client is not removed at the end of a call", STORE, "      watch?.stop();\n", "", 1],
-  ["the per-call timeouts are not applied", STORE, "        await c.query(this.settings);\n", "", 1],
-  ["a connection that arrives after the deadline is leaked instead of destroyed", STORE, "acquiring.then((c) => { if (timedOut) c.release(true); }", "acquiring.then((c) => { if (timedOut) c.release(); }", 1],
+  ["the per-call timeouts are not applied", STORE, "const applied = await c.query(this.settings);", "const applied = await c.query(\"SELECT 'on' AS sc\");", 1],
   ["the deadline does not mark COMMIT as uncertain once COMMIT was sent", STORE, "reject(new CoordinatorError(commitSent ? \"COMMIT_UNCERTAIN\" : \"CLIENT_TIMEOUT\"", "reject(new CoordinatorError(false ? \"COMMIT_UNCERTAIN\" : \"CLIENT_TIMEOUT\"", 1],
   ["strict JSON accepts NaN and Infinity", STORE, "return Number.isFinite(v) ? v : fail(\"non-finite number\");", "return v;", 1],
   ["strict JSON does not detect cycles in objects", STORE, "      if (path.has(v)) return fail(\"cycle\");\n      path.add(v);\n      const out: Record<string, unknown> = {};", "      path.add(v);\n      const out: Record<string, unknown> = {};", 1],
@@ -155,6 +154,26 @@ const MUTANTS = [
   ["SQL: any event (not only an UNCERTAIN one) can be administratively resolved", DDL, "  IF o.status <> 'UNCERTAIN' THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'only an UNCERTAIN event can be resolved'); END IF;", "", 1],
   ["SQL: the operator resolution needs no evidence", DDL, "IF p_evidence IS NULL OR char_length(p_evidence) < 10 OR char_length(p_evidence) > 2000 THEN", "IF false THEN", 1],
   ["SQL: delivery status changes are not written to the append-only history", DDL, "  PERFORM ${S}.outbox_status_change(p_event, v_to, p_actor, p_evidence);", "  UPDATE ${S}.outbox SET status = v_to WHERE event_id = p_event;", 1],
+  // Not a mutant of this list: the fsync / full_page_writes check cannot be exercised by a test, because both are postmaster settings that cannot be changed on a running server (restarting it would break every other suite).
+  // ---- cycle 4: D1-D9 and the deployment contract
+  ["D7: a connection that arrives after the deadline is leaked (never released)", STORE, "acquiring.then((c) => { if (timedOut) c.release(); }", "acquiring.then((c) => { if (timedOut) void c; }", 1],
+  ["D7: a connection that arrives after the deadline is destroyed (one reconnection per expired waiter)", STORE, "acquiring.then((c) => { if (timedOut) c.release(); }", "acquiring.then((c) => { if (timedOut) c.release(true); }", 1],
+  ["D4: FATAL and PANIC after COMMIT are taken for a definite answer", STORE, "&& !(terminal && commitSent)) {", ") {", 1],
+  ["D6: a connection lost before COMMIT is returned as a raw driver error", STORE, "if (terminal || (err instanceof DatabaseError && typeof err.code === \"string\") || isTransportError(err)) return new CoordinatorError(\"CONNECTION_LOST\"", "if (false as boolean) return new CoordinatorError(\"CONNECTION_LOST\"", 1],
+  ["D6: a lost lease at COMMIT is reported as a generic storage refusal", DDL, "(run %)', NEW.run_id USING ERRCODE = 'CR001', DETAIL = 'CLAIM_EXPIRED';", "(run %)', NEW.run_id USING ERRCODE = 'P0001';", 1],
+  ["D5: the store does not ask for synchronous_commit = on", STORE, "SET LOCAL synchronous_commit = on; ", "", 1],
+  ["D5: the store does not verify that synchronous_commit is in effect", STORE, "if (last?.rows?.[0]?.sc !== \"on\") throw", "if (false as boolean) throw", 1],
+  ["D2: a record variable of outbox_record_attempt is not pg_catalog-qualified (temp-table shadowing)", DDL, "  o pg_catalog.record;\n  r pg_catalog.record;\n", "  o record;\n  r record;\n", 1],
+  ["D2: v_to of outbox_resolve_uncertain is not pg_catalog-qualified", DDL, "  v_to pg_catalog.text;\n", "  v_to text;\n", 1],
+  ["D3: the validity and readiness of an index are not described", INSTALL, "|| ' valid=' || x.indisvalid::text || ' ready=' || x.indisready::text || ' live='", "|| ' valid=t ready=t live='", 1],
+  ["D1: the install of an existing schema does not require the roles", INSTALL, "if (options.roles === undefined || options.roles === null) throw new CoordinatorInstallError(", "if (false as boolean) throw new CoordinatorInstallError(", 1],
+  ["D1: the audit does not require the roles", INSTALL, "  if (roles === undefined || roles === null || typeof roles !== \"object\") throw new CoordinatorInstallError(", "  if (false as boolean) throw new CoordinatorInstallError(", 1],
+  ["D8: attempts may advance on an event that is no longer PENDING", DDL, "IF OLD.status <> 'PENDING' AND NEW.attempts <> OLD.attempts THEN", "IF false THEN", 1],
+  ["deployment: the owner's CREATE right on the database goes unnoticed", INSTALL, "if ((await q<{ ok: boolean }>(\"SELECT has_database_privilege($1, current_database(), 'CREATE') AS ok\", [owner]))[0]?.ok)", "if (false as boolean)", 1],
+  ["deployment: objects owned by the owner outside the schema go unnoticed", INSTALL, "WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", "WHERE false AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", 1],
+  ["deployment: functions owned by the owner outside the schema go unnoticed", INSTALL, "WHERE p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", "WHERE false AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", 1],
+  ["deployment: database-wide settings go unnoticed", INSTALL, "WHERE s.setrole = 0 AND (s.setdatabase = 0", "WHERE false AND s.setrole = 0 AND (s.setdatabase = 0", 1],
+  ["deployment: a parameter grant on session_replication_role goes unnoticed", INSTALL, "if ((await q<{ ok: boolean }>(\"SELECT has_parameter_privilege($1, $2, 'SET') AS ok\", [who, param]))[0]?.ok &&", "if (false &&", 1],
   // ---- audit and installation (reference derived from the build)
   ["SQL: a decision is not re-checked against the lease at COMMIT", DDL, "IF TG_OP = 'UPDATE' AND NEW.state = 'DECIDED' AND OLD.state <> 'DECIDED' AND NOT EXISTS (", "IF false AND NOT EXISTS (", 1],
   ["SQL: config and schema_info may be truncated", DDL, "CREATE TRIGGER config_no_truncate BEFORE TRUNCATE ON ${S}.config FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();\nCREATE TRIGGER schema_info_no_truncate BEFORE TRUNCATE ON ${S}.schema_info FOR EACH STATEMENT EXECUTE FUNCTION ${S}.forbid_mutation();\n", "", 1],

@@ -5,7 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { CoordinatorError, auditCoordinatorSchema, grantCoordinatorRoles, installCoordinatorSchema } from "../../src/coordinator/index.js";
+import { CoordinatorError, CoordinatorInstallError, classify, auditCoordinatorSchema, grantCoordinatorRoles, installCoordinatorSchema, referenceFingerprint } from "../../src/coordinator/index.js";
 import { TEST_DATABASE_URL, actionOf, approvedRun, coordinatorHarness, databaseAvailable, identity, sleep, type CoordinatorHarness } from "./harness.js";
 
 const available = await databaseAvailable();
@@ -14,6 +14,7 @@ const d = describe.skipIf(!available);
 d("audit blind spots (cold review, third revision)", () => {
   const tag = randomBytes(3).toString("hex");
   let admin: Pool;
+  const dbName = new URL(TEST_DATABASE_URL).pathname.slice(1);
   let n = 0;
   const created: { schema: string; owner: string; roles: string[] }[] = [];
   beforeAll(() => { admin = new Pool({ connectionString: TEST_DATABASE_URL, max: 2 }); admin.on("error", () => undefined); });
@@ -25,7 +26,7 @@ d("audit blind spots (cold review, third revision)", () => {
     await admin.end();
   });
 
-  async function fresh(beforeInstall?: (owner: string, roles: Record<string, string>) => Promise<void>): Promise<{ schema: string; owner: string; roles: Record<string, string> & { requester: string; reviewer: string; worker: string; dispatcher: string; operator: string; reader: string } }> {
+  async function fresh(beforeInstall?: (owner: string, roles: Record<string, string>) => Promise<void>, pool: Pool = admin): Promise<{ schema: string; owner: string; roles: Record<string, string> & { requester: string; reviewer: string; worker: string; dispatcher: string; operator: string; reader: string } }> {
     const i = ++n;
     const schema = `coord_bs${i}_${tag}`, owner = `cbo${i}_${tag}`;
     const roles = { requester: `cbq${i}_${tag}`, reviewer: `cbv${i}_${tag}`, worker: `cbw${i}_${tag}`, dispatcher: `cbd${i}_${tag}`, operator: `cbx${i}_${tag}`, reader: `cbr${i}_${tag}` };
@@ -33,12 +34,12 @@ d("audit blind spots (cold review, third revision)", () => {
     await admin.query(`CREATE ROLE ${owner} NOLOGIN`);
     for (const r of Object.values(roles)) await admin.query(`CREATE ROLE ${r} LOGIN PASSWORD 'pw'`);
     if (beforeInstall) await beforeInstall(owner, roles);
-    await installCoordinatorSchema(admin, { schema, owner });
-    await grantCoordinatorRoles(admin, schema, owner, roles);
+    await installCoordinatorSchema(pool, { schema, owner });
+    await grantCoordinatorRoles(pool, schema, owner, roles);
     return { schema, owner, roles };
   }
-  const audit = (x: { schema: string; owner: string; roles: Record<string, string> }): Promise<string> =>
-    auditCoordinatorSchema(admin, x.schema, x.owner, x.roles as never).then((v) => v.join("\n"));
+  const audit = (x: { schema: string; owner: string; roles: Record<string, string> }, pool: Pool = admin): Promise<string> =>
+    auditCoordinatorSchema(pool, x.schema, x.owner, x.roles as never).then((v) => v.join("\n"));
 
   it("a clean install audits clean (control)", async () => {
     expect(await audit(await fresh())).toBe("");
@@ -71,14 +72,69 @@ d("audit blind spots (cold review, third revision)", () => {
       expect(await audit(x), name).toMatch(expected);
     }
   });
+
+  it("D1: an audit or an install of an EXISTING schema never skips the privileges: without the roles it refuses to answer; with them, a schema that PUBLIC can write is reported", async () => {
+    const x = await fresh();
+    await expect(installCoordinatorSchema(admin, { schema: x.schema, owner: x.owner })).rejects.toThrow(/pass `roles`/);
+    await expect(auditCoordinatorSchema(admin, x.schema, x.owner, undefined as never)).rejects.toThrow(/needs the six application roles/);
+    await expect(referenceFingerprint(admin, x.owner, undefined as never)).rejects.toThrow(/needs the six application roles/);
+    expect(await installCoordinatorSchema(admin, { schema: x.schema, owner: x.owner, roles: x.roles })).toEqual({ created: false });
+    await admin.query(`GRANT INSERT, UPDATE ON ALL TABLES IN SCHEMA ${x.schema} TO PUBLIC; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA ${x.schema} TO PUBLIC; GRANT USAGE ON SCHEMA ${x.schema} TO PUBLIC`);
+    expect(await audit(x)).toMatch(/unexpected or different in the live catalog/);
+    await expect(installCoordinatorSchema(admin, { schema: x.schema, owner: x.owner, roles: x.roles })).rejects.toThrow(CoordinatorInstallError);
+  });
+
+  it("D3: an index that is not valid or not ready (a failed CREATE INDEX CONCURRENTLY leaves one: no longer maintained, no longer unique) is reported", async () => {
+    const x = await fresh();
+    expect(await audit(x)).toBe("");
+    await admin.query(`UPDATE pg_index SET indisvalid = false WHERE indexrelid = '${x.schema}.outbox_one_decision_event'::regclass`);
+    expect(await audit(x)).toMatch(/valid=false/);
+    await admin.query(`UPDATE pg_index SET indisvalid = true, indisready = false WHERE indexrelid = '${x.schema}.outbox_one_decision_event'::regclass`);
+    expect(await audit(x)).toMatch(/ready=false/);
+  });
+
+  it("database-wide settings that void the guarantees are reported (in a SCRATCH database: they affect every session of a database, so they must not touch the one the other suites use)", async () => {
+    const scratch = `bs_${tag}`;
+    await admin.query(`CREATE DATABASE ${scratch}`);
+    const u = new URL(TEST_DATABASE_URL); u.pathname = `/${scratch}`;
+    const sp = new Pool({ connectionString: u.toString(), max: 2 }); sp.on("error", () => undefined);
+    try {
+      const x = await fresh(undefined, sp);
+      expect(await audit(x, sp)).toBe("");
+      for (const [name, set, expected] of [["session_replication_role", "session_replication_role = replica", /session_replication_role/], ["synchronous_commit", "synchronous_commit = off", /synchronous_commit/]] as const) {
+        await admin.query(`ALTER DATABASE ${scratch} SET ${set}`);
+        expect(await audit(x, sp), name).toMatch(new RegExp(`database-wide or cluster-wide setting.*${expected.source}`));
+        await admin.query(`ALTER DATABASE ${scratch} RESET ${name}`);
+      }
+      expect(await audit(x, sp)).toBe("");
+    } finally { await sp.end().catch(() => undefined); await admin.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`).catch(() => undefined); }
+  });
+
+  it("deployment configuration that voids the guarantees is reported: the owner's CREATE rights and objects outside the schema, database-wide settings, parameter grants", async () => {
+    const cases: [string, (x: Awaited<ReturnType<typeof fresh>>) => Promise<void>, (x: Awaited<ReturnType<typeof fresh>>) => Promise<void>, RegExp][] = [
+      ["owner may CREATE in the database", (x) => admin.query(`GRANT CREATE ON DATABASE ${dbName} TO ${x.owner}`).then(() => undefined), (x) => admin.query(`REVOKE CREATE ON DATABASE ${dbName} FROM ${x.owner}`).then(() => undefined), /owner role can CREATE in the database/],
+      ["owner may CREATE in another schema", (x) => admin.query(`CREATE SCHEMA ${x.schema}_x; GRANT CREATE ON SCHEMA ${x.schema}_x TO ${x.owner}`).then(() => undefined), (x) => admin.query(`DROP SCHEMA IF EXISTS ${x.schema}_x CASCADE`).then(() => undefined), /owner role can CREATE in schema/],
+      ["owner owns a table elsewhere (without any CREATE right)", (x) => admin.query(`CREATE SCHEMA ${x.schema}_x; CREATE TABLE ${x.schema}_x.t (a int); ALTER TABLE ${x.schema}_x.t OWNER TO ${x.owner}`).then(() => undefined), (x) => admin.query(`DROP SCHEMA IF EXISTS ${x.schema}_x CASCADE`).then(() => undefined), /owns relation/],
+      ["owner owns a function elsewhere (without any CREATE right)", (x) => admin.query(`CREATE SCHEMA ${x.schema}_x; CREATE FUNCTION ${x.schema}_x.f() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION ${x.schema}_x.f() OWNER TO ${x.owner}`).then(() => undefined), (x) => admin.query(`DROP SCHEMA IF EXISTS ${x.schema}_x CASCADE`).then(() => undefined), /owns function/],
+      ["parameter grant on session_replication_role", (x) => admin.query(`GRANT SET ON PARAMETER session_replication_role TO ${x.roles.worker}`).then(() => undefined), (x) => admin.query(`REVOKE SET ON PARAMETER session_replication_role FROM ${x.roles.worker}`).then(() => undefined), /may SET session_replication_role/],
+    ];
+    for (const [name, apply, undo, expected] of cases) {
+      const x = await fresh();
+      expect(await audit(x), `${name}: clean before`).toBe("");
+      await apply(x);
+      try { expect(await audit(x), name).toMatch(expected); } finally { await undo(x); }
+      expect(await audit(x), `${name}: clean after`).toBe("");
+    }
+  });
+
 });
 
-d("a decision takes effect at COMMIT", () => {
+d("the lease at COMMIT is a best-effort check, and the temp-object shadowing is closed", () => {
   let h: CoordinatorHarness;
   beforeAll(async () => { h = await coordinatorHarness("lc"); });
   afterAll(async () => { await h?.close(); });
 
-  it("a transaction that holds complete_decision open past the lease is refused AT COMMIT (it holds the run lock, so nobody could take over meanwhile); the run stays APPROVED and a new claimer succeeds", async () => {
+  it("a COOPERATIVE worker that holds complete_decision open past the lease is refused at COMMIT, typed CLAIM_EXPIRED (it holds the run lock, so nobody could take over meanwhile); the run stays APPROVED and a new claimer succeeds", async () => {
     const run = "lease-commit";
     await approvedRun(h, run);
     const w = identity(run, "w");
@@ -88,8 +144,9 @@ d("a decision takes effect at COMMIT", () => {
       await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       await client.query(`SELECT * FROM ${h.schema}.complete_decision($1, $2, $3, $4, $5, '{}'::jsonb)`, [run, w.workerId, c.fencingEpoch, w.claimToken, actionOf(run)]);
       await sleep(700);
-      const res = await client.query("COMMIT").then(() => "committed", (e: Error) => e.message);
-      expect(res).toMatch(/lease of run .* expired before its decision was committed/);
+      const res = await client.query("COMMIT").then(() => "committed", (e: Error) => e);
+      expect((res as Error).message).toMatch(/claim expired or was released before the decision was committed/);
+      expect((classify(res, true) as CoordinatorError).code, "typed as CLAIM_EXPIRED, a definite answer").toBe("CLAIM_EXPIRED");
     } finally { await client.query("ROLLBACK").catch(() => undefined); client.release(); }
     expect((await h.store.getRun(run))?.state).toBe("APPROVED");
     const heir = identity(run, "heir");
@@ -103,5 +160,62 @@ d("a decision takes effect at COMMIT", () => {
     const c = await h.store.claimRun({ ...w, leaseMs: 60_000 });
     expect((await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch })).outbox.eventId).toContain(run);
     expect(CoordinatorError).toBeDefined();
+  });
+
+  it("KNOWN LIMIT (contract, not a guarantee): a HOSTILE worker skips the COMMIT-time lease check with SET CONSTRAINTS ... IMMEDIATE (no privilege needed) and decides after its lease expired; nobody else could act meanwhile because it holds the run lock", async () => {
+    const run = "lease-bypass";
+    await approvedRun(h, run);
+    const w = identity(run, "w");
+    const c = await h.store.claimRun({ ...w, leaseMs: 300 });
+    const client = await h.pools.worker.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await client.query(`SET CONSTRAINTS ${h.schema}.runs_outbox_pairing IMMEDIATE`);
+      await client.query(`SELECT * FROM ${h.schema}.complete_decision($1, $2, $3, $4, $5, '{}'::jsonb)`, [run, w.workerId, c.fencingEpoch, w.claimToken, actionOf(run)]);
+      await sleep(700);
+      await client.query("COMMIT");
+    } finally { await client.query("ROLLBACK").catch(() => undefined); client.release(); }
+    expect((await h.store.getRun(run))?.state, "documented: the decision was committed although its lease had expired").toBe("DECIDED");
+  });
+
+  it("D2: a temporary table named like a type (record, text, int4, ...) cannot weaken any dispatcher or operator function: a contested decision is STILL refused an attempt, and the operator closure still works", async () => {
+    const run = "shadow";
+    await approvedRun(h, run);
+    const w = identity(run, "w");
+    const c = await h.store.claimRun({ ...w, leaseMs: 60_000 });
+    const ev = (await h.store.completeDecision({ ...w, fencingEpoch: c.fencingEpoch })).outbox.eventId;
+    await h.store.recordDecision({ runId: run, decisionId: "late", kind: "REJECT", reviewerId: "carol" }); // contested: latch raised
+    const dsp = await h.pools.dispatcher.connect();
+    try {
+      for (const name of ["record", "text", "int4", "int8", "bool", "jsonb"]) {
+        await dsp.query(`CREATE TEMP TABLE "${name}" (run_id text, kind text, status text, attempts int, late_refusal_count bigint, late_revocation_count bigint, a int)`);
+        const res = await dsp.query(`SELECT ${h.schema}.outbox_record_attempt($1)`, [ev]).then(() => "ATTEMPTED", (e: Error & { detail?: string }) => e.detail ?? e.message);
+        await dsp.query(`DROP TABLE pg_temp."${name}"`);
+        expect(res, `temp table named ${name}`).toBe("BLOCKED_BY_LATE_SIGNAL");
+      }
+    } finally { dsp.release(); }
+    expect((await h.store.getOutbox(run))?.attempts).toBe(0);
+    // the operator function, on an event that WAS attempted and is uncertain (a late-refusal event is not contested)
+    const lateEv = (await h.store.getRun(run))?.lateRefusalCount === 1 ? `coordinator:v1:${run}:RUN_LATE_REFUSAL:late` : "";
+    await h.store.recordOutboxAttempt(lateEv);
+    await h.store.markOutboxUncertain(lateEv, { reason: "no answer from the provider" });
+    const op = await h.pools.operator.connect();
+    try {
+      await op.query('CREATE TEMP TABLE "text" (a int)');
+      await op.query('CREATE TEMP TABLE "record" (a int)');
+      await op.query(`SELECT ${h.schema}.outbox_resolve_uncertain($1, 'NOT_DELIVERED', 'operator1', 'checked the provider ledger: nothing')`, [lateEv]);
+    } finally { op.release(); }
+    expect((await h.store.listOutboxByStatus("RESOLVED_NOT_DELIVERED", 1000)).map((e) => e.eventId)).toContain(lateEv);
+  });
+
+  it("D2 (static): no variable declaration or cast in any function body names a built-in type without the pg_catalog qualification", async () => {
+    const rows = (await h.owner.query(`SELECT p.proname, p.prosrc FROM pg_proc p WHERE p.pronamespace = $1::regnamespace AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'plpgsql')`, [h.schema])).rows as { proname: string; prosrc: string }[];
+    expect(rows.length).toBeGreaterThan(20);
+    const types = "text|record|int2|int4|int8|bool|jsonb|timestamptz|bytea|numeric|uuid|varchar|bigint|integer|boolean|smallint";
+    for (const { proname, prosrc } of rows) {
+      const code = prosrc.replace(/--[^\n]*/g, "").replace(/'(?:[^']|'')*'/g, "''");
+      const bad = [...code.matchAll(new RegExp(`(?:^|[\\s(,])(?<!pg_catalog\\.)(?:[a-z_][a-z0-9_]*\\s+(${types})\\s*(?:;|:=)|::(${types})\\b)`, "gm"))].map((m) => m[0].trim());
+      expect(bad, `function ${proname}`).toEqual([]);
+    }
   });
 });

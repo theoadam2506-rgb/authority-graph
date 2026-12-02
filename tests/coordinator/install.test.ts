@@ -40,7 +40,7 @@ d("install and audit", () => {
 
   it("a fresh install is clean: the audit (structure, ACLs, column ACLs, role settings, memberships) finds nothing; installing again is a no-op that re-audits", async () => {
     expect(await audit()).toEqual([]);
-    expect(await installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole })).toEqual({ created: false });
+    expect(await installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole, roles: h.roles })).toEqual({ created: false });
   });
 
   it("the owner owns EVERYTHING and is a plain NOLOGIN role that nobody belongs to and that belongs to nobody; the application roles own nothing", async () => {
@@ -140,7 +140,7 @@ d("install and audit", () => {
       try {
         const found = (await audit()).join("\n");
         expect(found, t.name).toMatch(t.expect);
-        if (t.structural) await expect(installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole }), t.name).rejects.toThrow(CoordinatorInstallError);
+        if (t.structural) await expect(installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole, roles: h.roles }), t.name).rejects.toThrow(CoordinatorInstallError);
       } finally { await (t.as === "owner" ? asOwner : asAdmin)(run(t.undo)); }
       await clean(`after undoing: ${t.name}`);
     });
@@ -151,7 +151,7 @@ d("install and audit", () => {
     await asOwner(`CREATE OR REPLACE FUNCTION ${S()}.active_approvals(p_run pg_catalog.text) RETURNS pg_catalog.int4 LANGUAGE sql STABLE SET search_path = '' AS 'SELECT 99'`);
     try {
       expect((await audit()).join("\n")).toMatch(/function\|.*active_approvals/);
-      await expect(installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole })).rejects.toThrow(CoordinatorInstallError);
+      await expect(installCoordinatorSchema(h.owner, { schema: S(), owner: h.ownerRole, roles: h.roles })).rejects.toThrow(CoordinatorInstallError);
     } finally { await asOwner(original); }
     expect(await audit()).toEqual([]);
   });
@@ -178,10 +178,10 @@ d("install and audit", () => {
       expect(ddl).not.toBe(coordinatorSchemaSql({ schema: victim, owner: own }));
       const c = await ap.connect();
       try { await c.query("BEGIN"); await c.query(ddl.replace(/RESET ROLE;\s*$/, "RESET ROLE;")); await c.query(`SET LOCAL ROLE ${own}`); await c.query(`INSERT INTO ${victim}.schema_info (version) VALUES (1)`); await c.query("RESET ROLE"); await c.query("COMMIT"); } finally { c.release(); }
-      const found = (await auditCoordinatorSchema(h.owner, victim, own)).join("\n");
+      const found = (await auditCoordinatorSchema(h.owner, victim, own, h.roles)).join("\n");
       expect(found).toMatch(/is a member of the owner role|member of the owner role/); // the key to the schema is held by someone
       expect(found).toMatch(/function\|.*complete_decision/); // and its body is not the build's
-      await expect(installCoordinatorSchema(h.owner, { schema: victim, owner: own })).rejects.toThrow(CoordinatorInstallError);
+      await expect(installCoordinatorSchema(h.owner, { schema: victim, owner: own, roles: h.roles })).rejects.toThrow(CoordinatorInstallError);
     } finally {
       await ap.end().catch(() => undefined);
       await h.owner.query(`REVOKE CREATE ON DATABASE ${dbName} FROM ${attacker}`).catch(() => undefined);
@@ -208,11 +208,11 @@ d("install and audit", () => {
       await ap.query(`ALTER TABLE ${victim}.rls ENABLE ROW LEVEL SECURITY`);
       await ap.query(`CREATE POLICY p ON ${victim}.rls USING (${victim}.pwn() > 0)`);
       await ap.query(`INSERT INTO ${victim}.rls VALUES (1)`).catch(() => undefined);
-      const found = await auditCoordinatorSchema(h.owner, victim, own).catch((e: Error) => [`ERROR ${e.message}`]);
+      const found = await auditCoordinatorSchema(h.owner, victim, own, h.roles).catch((e: Error) => [`ERROR ${e.message}`]);
       expect(found.length).toBeGreaterThan(0);
       // the marker insert would be rolled back with the audit transaction, so the trap also RAISES: if the audit evaluated the planted view, its message would surface here
       expect(found.join("\n"), "the audit READ the planted view (and so evaluated attacker code) before the catalog matched").not.toMatch(/could not be read by this connection/);
-      await expect(installCoordinatorSchema(h.owner, { schema: victim, owner: h.ownerRole })).rejects.toThrow();
+      await expect(installCoordinatorSchema(h.owner, { schema: victim, owner: h.ownerRole, roles: h.roles })).rejects.toThrow();
       expect((await h.owner.query(`SELECT count(*)::int n FROM public.${marker}`)).rows[0].n, "the attacker's code never ran during the audit or the install").toBe(0);
       expect((await h.owner.query("SELECT rolsuper FROM pg_roles WHERE rolname = $1", [attacker])).rows[0].rolsuper).toBe(false);
       // pinned mode: a NON-superuser auditor that cannot derive the reference compares a pinned fingerprint, from the catalogs only
@@ -286,11 +286,11 @@ d("install and audit", () => {
   it("a PRE-EXISTING schema of the same name, even one with the right shape (the first draft's schema, owned by the administrator), is never adopted; nor is an empty hand-made one", async () => {
     const schema = `coord_old_${tag}`; extraSchemas.push(schema);
     await h.owner.query(schemaV0(schema));
-    await expect(installCoordinatorSchema(h.owner, { schema, owner: h.ownerRole })).rejects.toThrow(CoordinatorInstallError);
-    expect((await auditCoordinatorSchema(h.owner, schema, h.ownerRole)).length).toBeGreaterThan(5);
+    await expect(installCoordinatorSchema(h.owner, { schema, owner: h.ownerRole, roles: h.roles })).rejects.toThrow(CoordinatorInstallError);
+    expect((await auditCoordinatorSchema(h.owner, schema, h.ownerRole, h.roles)).length).toBeGreaterThan(5);
     const hand = `coord_hand_${tag}`; extraSchemas.push(hand);
     await h.owner.query(`CREATE SCHEMA ${hand}`);
-    await expect(installCoordinatorSchema(h.owner, { schema: hand, owner: h.ownerRole })).rejects.toThrow(/already exists and is not what this build installs/);
+    await expect(installCoordinatorSchema(h.owner, { schema: hand, owner: h.ownerRole, roles: h.roles })).rejects.toThrow(/already exists and is not what this build installs/);
   });
 
   it("the ordinary minimum is held by the database and part of the reference: a schema installed with ordinaryMinApprovals = 2 audits clean only with that option", async () => {
