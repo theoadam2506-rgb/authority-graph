@@ -155,6 +155,12 @@ jobs:
           tests/coordinator/policyDifferential.test.ts
           tests/coordinator/policy.test.ts
           tests/coordinator/dispatchSafety.test.ts
+          tests/dispatcher/ids.test.ts
+          tests/dispatcher/sqlContract.test.ts
+          tests/dispatcher/transitions.test.ts
+          tests/dispatcher/hostileRoles.test.ts
+          tests/dispatcher/install.test.ts
+          tests/dispatcher/killers.test.ts
           --reporter=default
           --reporter=json
           --outputFile.json=vitest-postgres.json
@@ -180,6 +186,10 @@ jobs:
       # Durable coordinator (src/coordinator): store, approval policy and SQL guards, each mutated; every mutant must be killed by tests/coordinator. Needs a role that may CREATE ROLE (CI connects as the container superuser).
       - name: Coordinator mutation check (every mutant must be killed)
         run: scripts/coordinator-mutation-check.sh
+
+      # Durable dispatcher, D1 (src/dispatcher): canonical JSON, identifiers, schema, roles, transitions and the audit, each mutated; every mutant must be killed by tests/dispatcher.
+      - name: Dispatcher mutation check (every mutant must be killed)
+        run: scripts/dispatcher-mutation-check.sh
 
       - name: Upload the Vitest JSON report
         if: ${{ !cancelled() }}
