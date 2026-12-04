@@ -17,7 +17,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const GUARD = path.join(REPO_ROOT, "scripts/check-postgres-report.mjs");
-/** The fifteen PostgreSQL suites the CI job runs, with their real test counts (154 in total). */
+/** The thirty-two PostgreSQL suites the CI job runs, with their real test counts (410 in total). */
 const SUITES: Readonly<Record<string, number>> = {
   "tests/storage/postgresEventStore.test.ts": 3,
   "tests/storage/postgresCapabilityIssuanceTransaction.test.ts": 15,
@@ -34,6 +34,23 @@ const SUITES: Readonly<Record<string, number>> = {
   "tests/engine/b1Backends.test.ts": 3,
   "tests/storage/postgresIsolation.test.ts": 14,
   "tests/sdk/d1SingleSnapshot.test.ts": 13,
+  "tests/coordinator/transitions.test.ts": 30,
+  "tests/coordinator/schemaGuards.test.ts": 16,
+  "tests/coordinator/outbox.test.ts": 10,
+  "tests/coordinator/fencing.test.ts": 13,
+  "tests/coordinator/commitLoss.test.ts": 17,
+  "tests/coordinator/processes.test.ts": 7,
+  "tests/coordinator/isolation.test.ts": 3,
+  "tests/coordinator/exploits.test.ts": 18,
+  "tests/coordinator/install.test.ts": 58,
+  "tests/coordinator/isolationFencing.test.ts": 6,
+  "tests/coordinator/deliveryStates.test.ts": 9,
+  "tests/coordinator/deadlines.test.ts": 7,
+  "tests/coordinator/killers.test.ts": 20,
+  "tests/coordinator/auditBlindSpots.test.ts": 12,
+  "tests/coordinator/policyDifferential.test.ts": 2,
+  "tests/coordinator/policy.test.ts": 9,
+  "tests/coordinator/dispatchSafety.test.ts": 19,
 };
 const SUITE_NAMES = Object.keys(SUITES);
 const EVENT_STORE_FILE = path.join(REPO_ROOT, "tests/storage/postgresEventStore.test.ts");
@@ -111,15 +128,15 @@ function allSuites(overrides: SuiteOverrides = {}): Record<string, readonly Asse
 }
 
 describe("scripts/check-postgres-report.mjs", () => {
-  it("accepts a report where all 154 PostgreSQL tests of the fifteen suites ran and passed", () => {
+  it("accepts a report where all 410 PostgreSQL tests of the thirty-two suites ran and passed", () => {
     const result = runGuardOn(vitestReport(allSuites()));
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("154/154 tests passed");
-    expect(result.stdout).toContain("in 15 required files");
+    expect(result.stdout).toContain("410/410 tests passed");
+    expect(result.stdout).toContain("in 32 required files");
     expect(result.status).toBe(0);
   });
 
-  it("accepts more than 154 passed tests (the floor is a minimum, not an exact count)", () => {
+  it("accepts more than 410 passed tests (the floor is a minimum, not an exact count)", () => {
     const result = runGuardOn(vitestReport(allSuites({ "tests/storage/postgresEventStore.test.ts": passing(4) })));
     expect(result.status).toBe(0);
   });
@@ -194,10 +211,10 @@ describe("scripts/check-postgres-report.mjs", () => {
     expect(result.stderr).toContain("tests/storage/postgresEventStore.test.ts failed as a file");
   });
 
-  it("rejects fewer than 154 passed tests when every suite still has a passing test", () => {
+  it("rejects fewer than 410 passed tests when every suite still has a passing test", () => {
     const result = runGuardOn(vitestReport(allSuites({ "tests/storage/postgresRedemptionReview.test.ts": passing(27) })));
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("only 153 PostgreSQL test(s) passed, expected at least 154");
+    expect(result.stderr).toContain("only 409 PostgreSQL test(s) passed, expected at least 410");
   });
 
   it("accepts a suite that grew and rejects one that shrank by a test (a deleted test is noticed)", () => {
@@ -220,7 +237,7 @@ describe("scripts/check-postgres-report.mjs", () => {
   });
 
   it("the suite counts used here add up to the floor of the guard", () => {
-    expect(Object.values(SUITES).reduce((a, b) => a + b, 0)).toBe(154);
+    expect(Object.values(SUITES).reduce((a, b) => a + b, 0)).toBe(410);
   });
 
   it("rejects an incomplete report (missing counters and testResults)", () => {
