@@ -1,6 +1,6 @@
 # Durable dispatcher to Authority — design (Draft, no implementation)
 
-Status: **design for review, nothing implemented.** Module to come: `src/dispatcher/`, independent of `src/coordinator/` internals and of the SPEC. No real provider, no deployment, no npm publication.
+Status: **design, decisions validated by the owner (section 11), nothing implemented.** Module to come: `src/dispatcher/`, independent of `src/coordinator/` internals and of the SPEC. No real provider, no deployment, no npm publication.
 Owner decisions applied: independent module; delivery storage in a **distinct PostgreSQL schema**; minimal SQL roles; Authority reached **only through its public SDK** (`authorize`, `redeem`, `report`); no change to the SPEC or the public API without the owner's agreement.
 
 ## 0. What the dispatcher is, and is not
@@ -82,18 +82,29 @@ Crash or unknown answer between 1 and 3 leaves an INTENT without RESULT ⇒ the 
 |---|---|---|
 | coordinator `recordOutboxAttempt` | `COMMIT_UNCERTAIN` | re-read the outbox row (`attempts`); the call is retry-safe by design (a retry may count twice: acceptable, documented) |
 | `authorize` | `UNAVAILABLE` or crash | `authorize` is idempotent per action id in Authority (same key returns the same ticket): safe to repeat |
-| `redeem` | `UNKNOWN_OUTCOME` / crash | **never repeated blindly**; read Authority's journal read-only for `CAPABILITY_REDEEMED` on this ticket (public `events()` — decision needed, §11). Journal says redeemed ⇒ `REDEEMED` but effect **not** started; says not redeemed ⇒ safe to try `redeem` again once, never an effect without a *confirmed* redemption |
+| `redeem` | `UNKNOWN_OUTCOME` / crash | **never repeated blindly**; read Authority's journal read-only (public `events()`, §6.1) for `CAPABILITY_REDEEMED` on this ticket. A redemption event found ⇒ `REDEEMED` but effect **not** started. **No event found proves nothing by itself**: unless every condition of §6.1 holds, the delivery stays `NEEDS_RECONCILIATION` and nothing is retried; never an effect without a *confirmed* redemption |
 | effect | no answer / crash after `EFFECT_STARTED` | `lookup(idempotencyKey)` on the target: receipt ⇒ `EFFECT_CONFIRMED`; "unknown key" ⇒ still `EFFECT_UNCERTAIN` (the request may be in flight) until the target's own retention rule says it cannot arrive; the operator closes with evidence |
 | `report` | any | `report` is idempotent (`ALREADY_REPORTED`); failing to record never hides the effect |
 | coordinator `markOutboxDispatched` | `COMMIT_UNCERTAIN` | replay is idempotent |
 
 `UNKNOWN_OUTCOME` from Authority and `COMMIT_UNCERTAIN` from the coordinator are **never** mapped to "not done". An `EFFECT_REFUSED` (definite refusal by the simulated target, e.g. a stale epoch) is the only path to a delivery that is known not to have produced an effect, and even then the coordinator event is **not** cancelled (an attempt exists): it goes through the operator's audited closure.
 
+### 6.1 Reading Authority's journal (`events()`): what an observation can and cannot prove
+
+`events()` is the only way, through the public SDK, to learn whether a ticket was redeemed. It is read-only and the dispatcher uses no other method for this and no table of Authority. **A positive observation is evidence; an absence is not.** A redemption may be in flight (a paused connection, a transaction that has not committed yet) when the read happens. The rules:
+
+* **Presence**: a `CAPABILITY_REDEEMED` event whose `capability_id` and `action_id` equal the stored ticket's and whose `decision_sequence` equals the stored one proves the redemption (any other content, or a second redemption of the same ticket, opens a reconciliation case).
+* **Freshness**: the read must **start after** the INTENT of the step under examination was committed and, for an absence, **after** the ticket's expiry plus a margin `W`. `W` must exceed the longest time a redemption transaction can stay open in Authority's backend (its statement, lock and idle-in-transaction timeouts); `W` is configuration, **its default is deliberately large and an unknown value blocks the conclusion**. Before `now ≥ expiresAt + W` (trusted clock) an absence is "not yet known".
+* **Completeness**: the read must return the whole journal up to its last sequence, from the primary of Authority's store (never a replica or a cache), and two reads separated by at least one second must agree on the last sequence and on the events they share. A truncated, paginated-and-incomplete, or erroring read is an unknown, not an empty journal.
+* **Continuity**: the event sequence numbers must be exactly contiguous from the first one; a gap, a duplicate, a decrease against the highest sequence this dispatcher ever stored (a restore or a rollback), or an event the dispatcher already saw that disappeared, is an integrity alarm: **every open delivery that depends on that journal goes to `NEEDS_RECONCILIATION`** and nothing is concluded from it.
+* **Conclusion**: only when presence is established, or when an absence satisfies freshness, completeness and continuity together, is a delivery moved forward by the dispatcher itself, and even then **never to a new generation** (§7). Anything else: block, open a reconciliation case, wait for the operator. The reading is recorded in `steps` (the highest sequence, the number of events, the time and the verdict), so the operator sees what was and was not established.
+
 ## 7. Late refusals, revocations, ticket expiry
 
 * The gate is read **three times**: before the coordinator attempt, before `redeem`, and after `redeem` immediately before the effect intent. A block before `redeem` costs nothing. A block after `redeem` means a consumed ticket without effect: state `REDEEMED_BLOCKED` (an open reconciliation case, no effect). The residual window between the third read and the target's execution is §10.
 * A refusal/revocation arriving **after** `EFFECT_STARTED` can no longer prevent anything: it opens a reconciliation case (`LATE_SIGNAL_AFTER_EFFECT`) and is never "applied".
-* Ticket expiry (default 10 min): a delivery that is still `AUTHORIZED` (not redeemed) when the ticket expires returns to `VERIFIED` and calls `authorize` again for the **same** action id (idempotent; Authority decides whether the same ticket may still be used or the action is exhausted). If Authority will not re-issue, the delivery is `BLOCKED(TICKET_EXHAUSTED)`; only an operator, **after the journal shows no redemption**, may bump `generation` (a new action id, an audited decision with evidence, same idempotency key).
+* * Ticket expiry (default 10 min): a delivery that is still `AUTHORIZED` (not redeemed) when the ticket expires returns to `VERIFIED` and calls `authorize` again for the **same** action id (idempotent; Authority decides whether the same ticket may still be used or the action is exhausted). If Authority will not re-issue, the delivery is `BLOCKED(TICKET_EXHAUSTED)`.
+* **Generation**: a new generation (a new action id, hence a new ticket) is created **only by an authorized operator, through a dedicated operator-role function, with an audited decision that records who, when, why and the evidence read (§6.1)**. The dispatcher **never** bumps it on its own and **never on the mere absence of a redemption event**. If non-redemption cannot be established reliably (§6.1), the delivery stays in `NEEDS_RECONCILIATION`; even when it is established, the bump is the operator's decision, not a consequence. The `idempotencyKey` of the effect is **identical across generations** (it derives from the event id only), so a re-authorization can never produce a second effect at a target that deduplicates; a target that does not deduplicate makes the bump unsafe, and the operator's audit must say so.
 
 ## 8. Multi-process, crash and restore
 
@@ -120,11 +131,27 @@ Crash or unknown answer between 1 and 3 leaves an INTENT without RESULT ⇒ the 
 7. **Trusted clock**: ticket expiry uses the injected clock; the database clock is used for leases.
 8. The coordinator's limits L1–L8 still apply in full.
 
-## 11. Decisions requested from the owner before implementation
+## 11. Decisions (validated by the owner)
 
-1. **Read of Authority's journal** for reconciliation uses the public `Authority.events()` (read-only). It is public but not in the list `authorize/redeem/report`. Without it a `redeem` of unknown outcome can only be settled by an operator. *Recommended: allow read-only `events()`, never any other method.*
-2. **Action text registry** in the dispatcher schema, validated by digest (no coordinator change). *Recommended.* Alternative: coordinator change to carry the text in the outbox payload (a separate, reviewed PR).
-3. **Generation bump** only by an audited operator decision after proof of non-redemption (§7). *Recommended.*
-4. **Who records approvals in Authority** (the independent proof): outside this module; the dispatcher only calls `authorize`. For tests, a fixture principal records delegations/approvals through `record`. Confirm that the dispatcher must not create approvals.
-5. **Same database as the coordinator** (separate schema and roles) versus a separate database: the former for the first version.
-6. **PR sequence** after this design: D1 canonical JSON + derivations + schema and roles (no loop) → D2 state machine and simulated target (single process) → D3 multi-process, crash and fencing → D4 reconciliation and restore → D5 end-to-end adversarial tests, each an isolated Draft with its own mutation list and a cold review.
+1. **Authority's journal**: read-only `Authority.events()` through the public SDK is allowed; no other method for reading, no access to Authority's internal tables. Its observations are bounded by §6.1 (freshness, completeness, continuity; an absence is never a proof of non-redemption; uncertainty blocks and opens a reconciliation).
+2. **Action text**: an independent registry in the dispatcher schema. The text must be canonical (RFC 8785), its digest must equal exactly the approved one, and no substitution of the action or its arguments is possible (verification of §3, redemption with an `observed` call rebuilt from the registered text). RFC 8785 vectors, domain separation of every derived identifier, and differential tests against Authority's canonicalizer are part of D1.
+3. **Generation**: incremented only by an authorized operator with an audited decision, never on an absence of event; the delivery stays in `NEEDS_RECONCILIATION` when non-redemption is not established; the effect's `idempotencyKey` is identical across generations (§7).
+4. **Authority approvals**: the dispatcher **never creates an Authority approval or delegation** and never converts a coordinator approval (HOST_ASSERTED) into one. Tests may pre-configure independent authorizations through fixture principals; an insufficient or inconsistent authorization is a refusal, never a bypass (`REQUIRES_APPROVAL` leaves the delivery waiting, `DENIED`/`UNKNOWN` block it).
+5. **PostgreSQL**: the same instance (and database) as the coordinator, schema `authority_dispatcher` separate, a dedicated NOLOGIN owner, roles `ingest`, `worker`, `operator`, `reader` with minimal privileges, all writes through `SECURITY DEFINER` functions, hostile-role SQL tests.
+6. **Sequence**: five successive Draft PRs, never simultaneous, each validated before the next: **D1** canonical JSON, deterministic identifiers, schema and roles; **D2** state machine, Authority integration through the SDK, simulated target; **D3** multi-process concurrency, real crashes, fencing and recovery; **D4** reconciliation, uncertain COMMITs, restores; **D5** end-to-end adversarial tests, mutations, final documentation.
+
+## 12. D1: scope, deliverables and test plan (no code before the verified merge of the coordinator fixes)
+
+**Scope**: canonical JSON and its vectors; deterministic identifiers; the `authority_dispatcher` schema (tables of §5, without any loop, worker or Authority call); roles and privileges; the transitions of §4 as SQL functions and triggers; hostile SQL tests; documented residual risks. No Authority integration, no effect, no network, no change to the public API or the SPEC.
+
+**Deliverables**: `src/dispatcher/canonicalJson.ts`, `ids.ts` (derivations), `ddl.ts` (schema, grants, the table of allowed transitions), `install.ts` (installer and reference-derived audit with the roles always required, following the coordinator's), `index.ts`; tests; a mutation script wired in CI; documentation of residual risks.
+
+**Tests of D1**:
+* RFC 8785 vectors (ordering, numbers, escapes, surrogates), rejection vectors, round-trip property tests, differential test against Authority's `canonicalizeToolArguments`/`argumentsDigest` (test code only).
+* Identifier vectors: stability, domain separation (an action id never equals an idempotency key or another domain's hash for the same inputs), distinctness per run/digest/generation, injectivity of the encoding (no ambiguity from separators), length and character set accepted by Authority.
+* SQL: every transition of §4 allowed and every other refused (exhaustive matrix), version/epoch/claim checks, append-only and hash-chain triggers, recomputation of `action_id` and `idempotency_key` in the database (a forged value is refused), digest check of `register_action`, size limits, strict identifiers, READ COMMITTED enforced, isolation levels refused.
+* Hostile roles: each role family can execute exactly its functions and nothing else; no DML, DDL, TRUNCATE, sequence or internal-helper access; no access to the coordinator schema through this module's roles; temp-table shadowing of every built-in type name (with the static scan of function bodies); `search_path` and injection attempts; pass-the-hash of claim tokens; `SET CONSTRAINTS`, `session_replication_role`, role-membership and default-privilege tricks; the audit detects each tamper (reference derived from the build, roles required).
+* Mutations: every check above has a mutant; all must be killed; equivalent mutants justified in writing.
+* CI: the dispatcher suites in the PostgreSQL job and in the guard's list, connection ceiling respected, `src/dispatcher/` imported by nothing else, no import of Authority internals.
+
+**Residual risks to document in D1**: the same as §10 plus the schema-level ones of the coordinator (hostile worker holding locks, restore erasing acknowledged state, superuser bypass, audit coverage limited to what it reads, rows not verified by the audit).
