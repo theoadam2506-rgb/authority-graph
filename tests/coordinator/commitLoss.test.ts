@@ -230,6 +230,10 @@ d("a connection lost during a coordinator write", () => {
       }
       expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "23505", severity }), false) as CoordinatorError).code).toBe("STORAGE_REJECTED");
     }
+    // defence in depth: an English FATAL or PANIC label is an ADDITIONAL signal, so even a SQLSTATE that is normally definite is not taken for an answer about durability when the server says the session or the server ended
+    for (const severity of ["FATAL", "PANIC"]) for (const code of ["40001", "23505", "P0001", "55P03"]) {
+      expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity }), true) as CoordinatorError).code, `${severity} ${code} after COMMIT`).toBe("COMMIT_UNCERTAIN");
+    }
     // a SQLSTATE that is in no list is never taken for a definite answer after COMMIT
     expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "99999", severity: "ERROR" }), true) as CoordinatorError).code).toBe("COMMIT_UNCERTAIN");
   });
