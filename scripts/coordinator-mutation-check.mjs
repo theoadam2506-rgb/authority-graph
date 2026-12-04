@@ -16,7 +16,7 @@ const SIGN = "SECURITY DEFINER SET search_path = '' AS $f$";
 /** [name, file, from, to, expected occurrences] */
 const MUTANTS = [
   // ---- the store: error classification, transactions, timeouts, deadlines, strict JSON
-  ["B5: any 5-character `code` (EPIPE, ECONNRESET...) is taken for a server answer", STORE, "if (err instanceof DatabaseError && typeof err.code === \"string\" && !CONNECTION_LOST(err.code) && !terminal) {", "if (typeof (err as { code?: unknown }).code === \"string\" && !CONNECTION_LOST((err as { code: string }).code) && !terminal) {", 1],
+  ["B5: any 5-character `code` (EPIPE, ECONNRESET...) is taken for a server answer", STORE, "if (err instanceof DatabaseError && typeof err.code === \"string\" && isDefiniteSqlState(err.code) && !terminal) {", "if (typeof (err as { code?: unknown }).code === \"string\" && isDefiniteSqlState((err as { code: string }).code) && !terminal) {", 1],
   ["B5: a lost COMMIT answer is reported as a plain error, not as uncertain", STORE, "  if (commitSent) return new CoordinatorError(\"COMMIT_UNCERTAIN\"", "  if (false as boolean) return new CoordinatorError(\"COMMIT_UNCERTAIN\"", 1],
   ["B5: a connection-class SQLSTATE (08xxx, 57P01-03) is reported as a refusal by the database", STORE, "const CONNECTION_LOST = (code: string): boolean => code.startsWith(\"08\") || code === \"57P01\" || code === \"57P02\" || code === \"57P03\";", "const CONNECTION_LOST = (_code: string): boolean => false;", 1],
   ["temporary objects are not discarded before a call", STORE, "this.settings = `DISCARD TEMP; SET LOCAL lock_timeout =", "this.settings = `SET LOCAL lock_timeout =", 1],
@@ -173,8 +173,11 @@ const MUTANTS = [
   ["deployment: objects owned by the owner outside the schema go unnoticed", INSTALL, "WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", "WHERE false AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", 1],
   ["deployment: functions owned by the owner outside the schema go unnoticed", INSTALL, "WHERE p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", "WHERE false AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1) AND n.nspname <> $2", 1],
   ["D6: a client that died while idle ('not queryable') is returned as a raw driver error", STORE, "|socket hang up|not queryable/i", "|socket hang up/i", 1],
-  ["D6: FATAL before COMMIT is taken for a definite refusal", STORE, "!CONNECTION_LOST(err.code) && !terminal) {", "!CONNECTION_LOST(err.code)) {", 1],
-  ["deployment: a database-wide synchronous_commit weaker than on goes unnoticed", INSTALL, "(cfg LIKE 'synchronous\\\\_commit=%' AND cfg NOT IN", "(false AND cfg NOT IN", 1],
+  ["D6: a session-ending SQLSTATE before COMMIT is taken for a refusal (not a lost connection)", STORE, "!terminal && !CONNECTION_LOST(err.code) && !isLikelySessionEnding(err.code)) return", "!terminal && !CONNECTION_LOST(err.code) && true) return", 1],
+  ["SQLSTATE: every SQLSTATE is a definite answer after COMMIT (the severity label alone decides)", STORE, "typeof err.code === \"string\" && isDefiniteSqlState(err.code) && !terminal) {", "typeof err.code === \"string\" && !terminal) {", 1],
+  ["SQLSTATE: the allow-list of definite codes is empty", STORE, "code === \"CR001\" || code.startsWith(\"P0\") || /^(22|23|40|42|0A|44)/.test(code) ||", "false ||", 1],
+  ["deployment: a database-wide synchronous_commit weaker than on goes unnoticed", INSTALL, "(lower(cfg) LIKE 'synchronous\\\\_commit=%' AND", "(false AND", 1],
+  ["deployment: synchronous_commit comparison is case sensitive", INSTALL, "lower(replace(cfg, '''', '')) NOT IN", "replace(cfg, '''', '') NOT IN", 1],
   ["deployment: session_replication_role set by the server goes unnoticed", INSTALL, "current_setting('session_replication_role') AS v\"))[0]?.v !== \"origin\"", "current_setting('session_replication_role') AS v\"))[0]?.v !== \"nothing\"", 1],
   ["deployment: database-wide settings go unnoticed", INSTALL, "WHERE s.setrole = 0 AND (s.setdatabase = 0", "WHERE false AND s.setrole = 0 AND (s.setdatabase = 0", 1],
   ["deployment: a parameter grant on session_replication_role goes unnoticed", INSTALL, "if ((await q<{ ok: boolean }>(\"SELECT has_parameter_privilege($1, $2, 'SET') AS ok\", [who, param]))[0]?.ok &&", "if (false &&", 1],
