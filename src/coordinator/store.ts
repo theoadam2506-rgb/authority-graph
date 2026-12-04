@@ -472,6 +472,10 @@ function lease(v: unknown): number {
 }
 
 const DOMAIN_CODES = new Set<CoordinatorErrorCode>(["INVALID_INPUT", "RUN_NOT_FOUND", "RUN_EXISTS", "NOT_REQUESTER", "ILLEGAL_TRANSITION", "POLICY_MISMATCH", "VERSION_CONFLICT", "NOT_CLAIMABLE", "CLAIM_HELD", "STALE_FENCING", "CLAIM_EXPIRED", "DECISION_ID_REUSED", "DECISION_LIMIT", "PAYLOAD_MISMATCH", "ACTION_MISMATCH", "BLOCKED_BY_LATE_SIGNAL", "ISOLATION_LEVEL", "UNCERTAIN_EVENT", "NOT_PENDING", "ATTEMPTED_EVENT", "EVENT_NOT_FOUND", "NO_ATTEMPT"]);
+/** SQLSTATEs that PostgreSQL raises as ordinary errors (never FATAL or PANIC): safe to treat as the server's definite answer, also after COMMIT was sent. Closed list; anything else is not an answer about durability. */
+const isDefiniteSqlState = (code: string): boolean => code === "CR001" || code.startsWith("P0") || /^(22|23|40|42|0A|44)/.test(code) || code === "55P03" || code === "57014" || code === "25001" || code === "25P01" || code === "25P02";
+/** SQLSTATEs whose usual severity is FATAL or PANIC (session or server ends): before COMMIT they are a lost connection, not a refusal, whatever the translated severity says. */
+const isLikelySessionEnding = (code: string): boolean => code === "25P03" || code === "57P05" || code === "XX000" || code.startsWith("53") || code.startsWith("58") || code.startsWith("57P") || code.startsWith("28") || code.startsWith("3D") || code.startsWith("XX");
 const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code === "57P01" || code === "57P02" || code === "57P03";
 
 /**
@@ -481,9 +485,12 @@ const CONNECTION_LOST = (code: string): boolean => code.startsWith("08") || code
  */
 export function classify(err: unknown, commitSent: boolean): unknown {
   if (err instanceof CoordinatorError) return err;
-  // FATAL and PANIC end the session or the server, possibly in the middle of the commit's WAL flush: after COMMIT was sent they say nothing about durability (COMMIT_UNCERTAIN); before it, nothing was committed (CONNECTION_LOST). Whatever their SQLSTATE.
+  // The decision does NOT depend on the severity label: the driver reports it TRANSLATED (lc_messages), so on a server whose messages are not English "PANIC" arrives as "PANIK" and a FATAL/PANIC check on the text would
+  // silently stop working, turning a possibly-committed write into "refused". The SQLSTATE is locale-independent. A DatabaseError is a DEFINITE answer only if its SQLSTATE is in a closed list of codes that
+  // PostgreSQL raises as plain errors of a statement or of a deferred check at COMMIT; every other SQLSTATE (including those of FATAL and PANIC: XX000, 53xxx, 58xxx, 57P0x, 25P03...) says nothing about durability.
+  // The English severity is kept as an additional signal, never as the only one.
   const terminal = err instanceof DatabaseError && (err.severity === "FATAL" || err.severity === "PANIC");
-  if (err instanceof DatabaseError && typeof err.code === "string" && !CONNECTION_LOST(err.code) && !terminal) {
+  if (err instanceof DatabaseError && typeof err.code === "string" && isDefiniteSqlState(err.code) && !terminal) {
     if (err.code === "CR001") {
       const code = err.detail as CoordinatorErrorCode | undefined;
       return code !== undefined && DOMAIN_CODES.has(code) ? new CoordinatorError(code, err.message, { cause: err }) : new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
@@ -494,6 +501,7 @@ export function classify(err: unknown, commitSent: boolean): unknown {
   }
   if (commitSent) return new CoordinatorError("COMMIT_UNCERTAIN", "the connection was lost after COMMIT was sent: the write may or may not be durable; retry (every operation is retry-safe)", { cause: err });
   // Before COMMIT was sent nothing was committed: a lost connection is a typed, retryable "not committed" answer, not a raw driver error.
+  if (err instanceof DatabaseError && typeof err.code === "string" && !terminal && !CONNECTION_LOST(err.code) && !isLikelySessionEnding(err.code)) return new CoordinatorError("STORAGE_REJECTED", "the database refused the operation", { cause: err });
   if (terminal || (err instanceof DatabaseError && typeof err.code === "string") || isTransportError(err)) return new CoordinatorError("CONNECTION_LOST", "the connection was lost before COMMIT was sent: nothing was committed; retry", { cause: err });
   return err;
 }

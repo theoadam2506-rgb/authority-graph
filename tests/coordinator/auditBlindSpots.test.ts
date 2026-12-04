@@ -107,6 +107,16 @@ d("audit blind spots (cold review, third revision)", () => {
         expect(await audit(x, sp), name).toMatch(new RegExp(`database-wide or cluster-wide setting.*${expected.source}`));
         await admin.query(`ALTER DATABASE ${scratch} RESET ${name}`);
       }
+      for (const v of ["'ON'", "'On'", "'REMOTE_APPLY'", "true", "'Yes'", "1"]) {
+        await admin.query(`ALTER DATABASE ${scratch} SET synchronous_commit = ${v}`);
+        expect(await audit(x, sp), `synchronous_commit = ${v} is as strong as on: not a violation, whatever its case`).toBe("");
+        await admin.query(`ALTER DATABASE ${scratch} RESET synchronous_commit`);
+      }
+      for (const v of ["'OFF'", "'Local'", "'REMOTE_WRITE'", "false"]) {
+        await admin.query(`ALTER DATABASE ${scratch} SET synchronous_commit = ${v}`);
+        expect(await audit(x, sp), `synchronous_commit = ${v} is weaker than on`).toMatch(/synchronous_commit/);
+        await admin.query(`ALTER DATABASE ${scratch} RESET synchronous_commit`);
+      }
       await admin.query(`ALTER DATABASE ${scratch} SET synchronous_commit = remote_apply`);
       expect(await audit(x, sp), "a STRONGER durability setting is not a violation").toBe("");
       await admin.query(`ALTER DATABASE ${scratch} RESET synchronous_commit`);

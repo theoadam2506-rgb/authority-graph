@@ -215,6 +215,23 @@ d("a connection lost during a coordinator write", () => {
       expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity }), true) as CoordinatorError).code, `${severity} ${code}`).toBe("COMMIT_UNCERTAIN");
     }
     expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "23505", severity: "ERROR" }), true) as CoordinatorError).code).toBe("STORAGE_REJECTED");
+    // LOCALIZATION: the driver reports the severity TRANSLATED (lc_messages); the decision must not depend on it. Whatever the label says, the SQLSTATE decides.
+    const localized = ["PANIK", "ПАНИКА", "ВАЖНО", "FATALE", "致命错误", "ERREUR", "FEHLER", "", "weird label"];
+    for (const severity of localized) {
+      for (const code of ["58030", "53100", "XX000", "25P03", "57P05", "53300", "08006", "57P01"]) {
+        expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity }), true) as CoordinatorError).code, `[${severity}] ${code} after COMMIT`).toBe("COMMIT_UNCERTAIN");
+      }
+      for (const code of ["23505", "40001", "40P01", "P0001", "22003", "42501", "0A000", "55P03", "57014"]) {
+        expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity }), true) as CoordinatorError).code, `[${severity}] ${code} after COMMIT is a definite answer`).not.toBe("COMMIT_UNCERTAIN");
+      }
+      expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "CR001", severity, detail: "CLAIM_EXPIRED" }), true) as CoordinatorError).code, `[${severity}] CR001`).toBe("CLAIM_EXPIRED");
+      for (const code of ["58030", "XX000", "25P03", "57P05", "53100", "08006", "08003", "57P01", "57P02", "57P03"]) {
+        expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code, severity }), false) as CoordinatorError).code, `[${severity}] ${code} before COMMIT: the session ended, nothing was committed`).toBe("CONNECTION_LOST");
+      }
+      expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "23505", severity }), false) as CoordinatorError).code).toBe("STORAGE_REJECTED");
+    }
+    // a SQLSTATE that is in no list is never taken for a definite answer after COMMIT
+    expect((classify(Object.assign(new DatabaseError("x", 0, "error"), { code: "99999", severity: "ERROR" }), true) as CoordinatorError).code).toBe("COMMIT_UNCERTAIN");
   });
 
   it("a NON-database failure after a write (a bug in the caller's own code path) rolls the whole transaction back: nothing is committed", async () => {
