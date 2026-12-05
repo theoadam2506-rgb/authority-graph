@@ -17,7 +17,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const GUARD = path.join(REPO_ROOT, "scripts/check-postgres-report.mjs");
-/** The thirty-two PostgreSQL suites the CI job runs, with their real test counts (410 in total). */
+/** The thirty-nine PostgreSQL suites the CI job runs, with their real test counts (535 in total). */
 const SUITES: Readonly<Record<string, number>> = {
   "tests/storage/postgresEventStore.test.ts": 3,
   "tests/storage/postgresCapabilityIssuanceTransaction.test.ts": 15,
@@ -48,6 +48,13 @@ const SUITES: Readonly<Record<string, number>> = {
   "tests/coordinator/deadlines.test.ts": 7,
   "tests/coordinator/killers.test.ts": 20,
   "tests/coordinator/auditBlindSpots.test.ts": 12,
+  "tests/dispatcher/ids.test.ts": 8,
+  "tests/dispatcher/sqlContract.test.ts": 32,
+  "tests/dispatcher/transitions.test.ts": 5,
+  "tests/dispatcher/hostileRoles.test.ts": 10,
+  "tests/dispatcher/install.test.ts": 35,
+  "tests/dispatcher/killers.test.ts": 17,
+  "tests/dispatcher/attempts.test.ts": 18,
   "tests/coordinator/policyDifferential.test.ts": 2,
   "tests/coordinator/policy.test.ts": 9,
   "tests/coordinator/dispatchSafety.test.ts": 19,
@@ -128,15 +135,15 @@ function allSuites(overrides: SuiteOverrides = {}): Record<string, readonly Asse
 }
 
 describe("scripts/check-postgres-report.mjs", () => {
-  it("accepts a report where all 410 PostgreSQL tests of the thirty-two suites ran and passed", () => {
+  it("accepts a report where all 535 PostgreSQL tests of the thirty-nine suites ran and passed", () => {
     const result = runGuardOn(vitestReport(allSuites()));
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("410/410 tests passed");
-    expect(result.stdout).toContain("in 32 required files");
+    expect(result.stdout).toContain("535/535 tests passed");
+    expect(result.stdout).toContain("in 39 required files");
     expect(result.status).toBe(0);
   });
 
-  it("accepts more than 410 passed tests (the floor is a minimum, not an exact count)", () => {
+  it("accepts more than 535 passed tests (the floor is a minimum, not an exact count)", () => {
     const result = runGuardOn(vitestReport(allSuites({ "tests/storage/postgresEventStore.test.ts": passing(4) })));
     expect(result.status).toBe(0);
   });
@@ -211,10 +218,10 @@ describe("scripts/check-postgres-report.mjs", () => {
     expect(result.stderr).toContain("tests/storage/postgresEventStore.test.ts failed as a file");
   });
 
-  it("rejects fewer than 410 passed tests when every suite still has a passing test", () => {
+  it("rejects fewer than 535 passed tests when every suite still has a passing test", () => {
     const result = runGuardOn(vitestReport(allSuites({ "tests/storage/postgresRedemptionReview.test.ts": passing(27) })));
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("only 409 PostgreSQL test(s) passed, expected at least 410");
+    expect(result.stderr).toContain("only 534 PostgreSQL test(s) passed, expected at least 535");
   });
 
   it("accepts a suite that grew and rejects one that shrank by a test (a deleted test is noticed)", () => {
@@ -237,7 +244,7 @@ describe("scripts/check-postgres-report.mjs", () => {
   });
 
   it("the suite counts used here add up to the floor of the guard", () => {
-    expect(Object.values(SUITES).reduce((a, b) => a + b, 0)).toBe(410);
+    expect(Object.values(SUITES).reduce((a, b) => a + b, 0)).toBe(535);
   });
 
   it("rejects an incomplete report (missing counters and testResults)", () => {

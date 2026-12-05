@@ -62,6 +62,8 @@ describe("module boundary", () => {
   it("nothing outside src/coordinator (and its tests) imports the module: the engine, the storage layer, the SDK and the public entry points are unchanged", () => {
     for (const file of walk(path.join(ROOT, "src"))) {
       if (file.includes(`${path.sep}coordinator${path.sep}`)) continue;
+      // the dispatcher (src/dispatcher) names the coordinator's event ids and documents the relation, but never IMPORTS it: that is asserted by tests/dispatcher/install.test.ts (module boundary)
+      if (file.includes(`${path.sep}dispatcher${path.sep}`)) { expect(readFileSync(file, "utf8"), path.relative(ROOT, file)).not.toMatch(/from\s+"[^"]*coordinator/); continue; }
       expect(readFileSync(file, "utf8"), path.relative(ROOT, file)).not.toMatch(/coordinator/i);
     }
     const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { exports?: Record<string, unknown>; files?: string[] };
