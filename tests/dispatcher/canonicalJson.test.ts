@@ -178,6 +178,28 @@ describe("DIFFERENTIAL against Authority (canonicalizeToolArguments / argumentsD
     expect(bothRefused).toBeGreaterThanOrEqual(0);
   });
 
+  it("F3: a toJSON visible on the object, OWN OR INHERITED, is refused at any depth (a polluted Object.prototype or Array.prototype cannot change the canonical form); and key order never matters for what is accepted", () => {
+    const polluted = (proto: object, fn: () => void): void => {
+      Object.defineProperty(proto, "toJSON", { value: () => ({ x: 1 }), configurable: true, enumerable: false, writable: true });
+      try { fn(); } finally { delete (proto as Record<string, unknown>)["toJSON"]; }
+    };
+    polluted(Object.prototype, () => {
+      expect(() => canonicalize({ a: 1, b: 2 })).toThrow(/toJSON/);
+      expect(() => canonicalize({ a: { b: { c: 1 } } })).toThrow(/toJSON/);
+      expect(() => canonicalize([{ a: 1 }])).toThrow(/toJSON/);
+      expect(() => canonicalize(Object.create(null) as object), "its structuredClone is an ordinary object that inherits the pollution: refused (fail closed)").toThrow(/toJSON/);
+      expect(isCanonicalText('{"a":1}')).toBe(false);
+    });
+    polluted(Array.prototype, () => {
+      expect(() => canonicalize([1, 2])).toThrow(/toJSON/);
+      expect(() => canonicalize({ a: [1] })).toThrow(/toJSON/);
+      expect(() => canonicalize({ a: 1 })).not.toThrow();
+    });
+    expect(canonicalize({ a: 1, b: 2 })).toBe('{"a":1,"b":2}'); // the pollution is gone: back to normal
+    const orders: unknown[] = [{ b: [{ y: 1, x: 2 }], a: { d: 1, c: 2 }, "10": 1, "2": 1 }, { "2": 1, a: { c: 2, d: 1 }, "10": 1, b: [{ x: 2, y: 1 }] }, JSON.parse('{"10":1,"b":[{"x":2,"y":1}],"2":1,"a":{"c":2,"d":1}}')];
+    expect(new Set(orders.map((o) => canonicalize(o))).size).toBe(1);
+  });
+
   it("KNOWN AUTHORITY DEFECT, pinned (see the Authority analysis PR): for an object with an own non-null toJSON property Authority serializes in INSERTION order, so two equal objects get different texts and digests; the dispatcher refuses these objects instead of following it", () => {
     const a = { toJSON: 1, a: 2 }, b = { a: 2, toJSON: 1 };
     expect(canonicalizeToolArguments(a)).toBe('{"toJSON":1,"a":2}');

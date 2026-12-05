@@ -33,6 +33,8 @@ const ACTOR_RE = "^[a-z0-9][a-z0-9._@:+-]{0,127}$";
 const EVENT_RE = "^coordinator:v1:[A-Za-z0-9][A-Za-z0-9._-]{0,127}:RUN_APPROVED_DECIDED$";
 const TOKEN_RE = "^[A-Za-z0-9_-]{43,128}$";
 const REASON_RE = "^[A-Z][A-Z0-9_]{2,63}$";
+// an instant the database reads the same way in EVERY session: ISO 8601 with an EXPLICIT zone (Z or an offset), never a zone-less string (it would be read in the session's TimeZone)
+const INSTANT_RE = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$";
 export const NAME_PATTERN = new RegExp(NAME_RE);
 export const ACTOR_PATTERN = new RegExp(ACTOR_RE);
 export const TOKEN_PATTERN = new RegExp(TOKEN_RE);
@@ -308,6 +310,7 @@ BEGIN
     SELECT 1 FROM ${S}.steps o WHERE o.event_id = p_event AND o.generation = d.generation AND o.kind = 'JOURNAL_OBSERVATION' AND o.detail->>'verdict' = 'ABSENT_ESTABLISHED'
       AND o.seq > coalesce(v_redeem_intent.seq, 0)
       AND o.detail->>'complete' = 'true' AND o.detail->>'continuous' = 'true'
+      AND (o.detail->>'readAt') ~ '${INSTANT_RE}'
       AND pg_catalog.pg_input_is_valid(o.detail->>'readAt', 'pg_catalog.timestamptz')
       AND (o.detail->>'readAt')::pg_catalog.timestamptz <= o.at
       AND ((v_redeem_intent.at IS NULL) OR (o.detail->>'readAt')::pg_catalog.timestamptz >= v_redeem_intent.at)
@@ -379,6 +382,12 @@ BEGIN
     IF NOT ${S}.transition_allowed(OLD.state, NEW.state) THEN RAISE EXCEPTION 'dispatcher: illegal transition % -> %', OLD.state, NEW.state USING ERRCODE = 'P0001'; END IF;
     IF NEW.state = 'REDEEMED_BLOCKED' AND EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = OLD.event_id AND s.generation = OLD.generation AND s.kind IN ('EFFECT', 'EFFECT_LOOKUP')) THEN
       RAISE EXCEPTION 'dispatcher: REDEEMED_BLOCKED means that no effect was started: an effect step is on record' USING ERRCODE = 'P0001';
+    END IF;
+    IF OLD.state = 'AUTHORIZED' AND NEW.state = 'ATTEMPTED' AND OLD.ticket_expires_at > clock_timestamp() THEN
+      RAISE EXCEPTION 'dispatcher: a ticket that has not expired is not given up' USING ERRCODE = 'P0001';
+    END IF;
+    IF NEW.state = 'AUTHORIZED' AND NEW.generation = OLD.generation AND OLD.ticket_expires_at IS NOT NULL AND NEW.ticket_expires_at < OLD.ticket_expires_at THEN
+      RAISE EXCEPTION 'dispatcher: the expiry bound of a generation only grows' USING ERRCODE = 'P0001';
     END IF;
     IF NEW.state = 'VERIFIED' AND OLD.state IN ('BLOCKED', 'NEEDS_RECONCILIATION') AND NEW.generation = OLD.generation THEN
       RAISE EXCEPTION 'dispatcher: leaving BLOCKED or NEEDS_RECONCILIATION for VERIFIED needs a new generation (an operator decision)' USING ERRCODE = 'P0001';
@@ -588,6 +597,7 @@ BEGIN
   PERFORM ${S}.require_read_committed();
   IF p_kind IS NULL OR p_phase IS NULL OR p_outcome IS NULL OR p_detail IS NULL THEN PERFORM ${S}.fail('INVALID_INPUT', 'a step needs a kind, a phase, an outcome and a detail'); END IF;
   IF pg_catalog.jsonb_typeof(p_detail) <> 'object' OR octet_length(p_detail::pg_catalog.text) > ${L.maxStepDetailBytes} THEN PERFORM ${S}.fail('INVALID_INPUT', 'the step detail must be a JSON object of bounded size'); END IF;
+  IF p_detail->'readAt' IS NOT NULL AND (pg_catalog.jsonb_typeof(p_detail->'readAt') <> 'string' OR (p_detail->>'readAt') !~ '${INSTANT_RE}') THEN PERFORM ${S}.fail('INVALID_INPUT', 'readAt is an ISO 8601 instant with an explicit zone'); END IF;
   d := ${S}.locked_claim(p_event, p_worker, p_epoch, p_token);
   IF NOT ${S}.step_allowed(p_kind, p_phase, d.state) THEN PERFORM ${S}.fail('STEP_NOT_ALLOWED', 'this step is not allowed in state ' || d.state); END IF;
   IF (p_phase = 'INTENT') <> (p_outcome = 'PENDING') OR (p_phase = 'OBSERVATION') <> (p_outcome = 'OBSERVED') OR (p_phase = 'RESULT' AND p_outcome NOT IN ('DEFINITE_OK', 'DEFINITE_REFUSED', 'UNKNOWN')) THEN
@@ -643,6 +653,8 @@ BEGIN
   IF p_to = 'REDEEMED_BLOCKED' AND EXISTS (SELECT 1 FROM ${S}.steps st WHERE st.event_id = p_event AND st.generation = d.generation AND st.kind IN ('EFFECT', 'EFFECT_LOOKUP')) THEN
     PERFORM ${S}.fail('EFFECT_ALREADY_STARTED', 'REDEEMED_BLOCKED means that no effect was started: an effect step is on record');
   END IF;
+  -- a ticket is given up only when the DATABASE says it has expired (a GATE step that claims it is not enough)
+  IF p_to = 'ATTEMPTED' AND d.state = 'AUTHORIZED' AND d.ticket_expires_at > pg_catalog.clock_timestamp() THEN PERFORM ${S}.fail('TICKET_STILL_VALID', 'the ticket has not expired yet'); END IF;
   IF p_to = 'CLOSED_BY_OPERATOR' THEN PERFORM ${S}.fail('OPERATOR_ONLY', 'only an operator closes a delivery'); END IF;
   IF NOT ${S}.transition_allowed(d.state, p_to) THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'illegal transition ' || d.state || ' -> ' || p_to); END IF;
   IF p_to IN ('BLOCKED', 'NEEDS_RECONCILIATION') THEN PERFORM ${S}.require_match(p_reason, '${REASON_RE}', 'reason code'); ELSIF p_reason IS NOT NULL THEN PERFORM ${S}.fail('INVALID_INPUT', 'a reason is only given when blocking or opening a reconciliation'); END IF;
@@ -655,9 +667,11 @@ BEGIN
     IF coalesce(p_ticket->>'capabilityId', '') = '' OR coalesce(p_ticket->>'agentId', '') = '' OR coalesce(p_ticket->>'fingerprint', '') = '' THEN PERFORM ${S}.fail('INVALID_TICKET', 'the ticket lacks its capability, agent or fingerprint'); END IF;
     -- the ticket must say the same as the database: the agent of the registered action, the expiry and the decision sequence it is stored with
     IF p_ticket->>'agentId' IS DISTINCT FROM (SELECT (a.action_text::pg_catalog.jsonb)->>'agentId' FROM ${S}.actions a WHERE a.run_id = d.run_id AND a.action_digest = d.action_digest) THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket is for another agent than the registered action'); END IF;
-    IF NOT pg_catalog.pg_input_is_valid(p_ticket->>'expiresAt', 'pg_catalog.timestamptz') OR (p_ticket->>'expiresAt')::pg_catalog.timestamptz <> p_ticket_expires THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket expiry is not the one stored'); END IF;
+    IF (p_ticket->>'expiresAt') IS NULL OR (p_ticket->>'expiresAt') !~ '${INSTANT_RE}' OR NOT pg_catalog.pg_input_is_valid(p_ticket->>'expiresAt', 'pg_catalog.timestamptz') OR (p_ticket->>'expiresAt')::pg_catalog.timestamptz <> p_ticket_expires THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket expiry is not the one stored'); END IF;
     IF NOT pg_catalog.pg_input_is_valid(p_ticket->>'decisionSequence', 'pg_catalog.int8') OR (p_ticket->>'decisionSequence')::pg_catalog.int8 <> p_decision_sequence THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket decision sequence is not the one stored'); END IF;
     IF p_ticket_expires <= pg_catalog.clock_timestamp() THEN PERFORM ${S}.fail('TICKET_EXPIRED', 'the ticket has already expired'); END IF;
+    -- the expiry bound of a generation only grows: a ticket that is still redeemable is never replaced by one that expires earlier
+    IF d.ticket_expires_at IS NOT NULL AND p_ticket_expires < d.ticket_expires_at THEN PERFORM ${S}.fail('TICKET_EXPIRY_REGRESSED', 'a new ticket cannot expire before the one this generation already held'); END IF;
   ELSIF p_ticket IS NOT NULL OR p_ticket_expires IS NOT NULL OR p_decision_sequence IS NOT NULL THEN
     PERFORM ${S}.fail('INVALID_INPUT', 'a ticket is only given with AUTHORIZED');
   END IF;

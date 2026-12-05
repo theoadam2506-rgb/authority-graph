@@ -174,6 +174,16 @@ const MUTANTS = [
   ["SQL: the journal window after the ticket's expiry is not applied", DDL, "      AND ((d.ticket_expires_at IS NULL) OR (o.detail->>'readAt')::pg_catalog.timestamptz >= d.ticket_expires_at + pg_catalog.make_interval(secs => w / 1000.0))\n", "", 1],
   ["SQL: the generation blockers are not checked by the function", DDL, "  IF v_blocker IS NOT NULL THEN PERFORM ${S}.fail(v_blocker, 'a new generation is refused: ' || v_blocker); END IF;", "", 1],
   ["SQL: the generation blockers are not checked by the guard trigger", DDL, "    IF ${S}.generation_blockers(OLD.event_id) IS NOT NULL THEN RAISE EXCEPTION 'dispatcher: a new generation is refused: %', ${S}.generation_blockers(OLD.event_id) USING ERRCODE = 'P0001'; END IF;", "", 1],
+  // ---- F1 / F2 / F3 of the second cold review
+  ["SQL: a ticket that is still valid is given up on a gate's word (advance)", DDL, "AND d.ticket_expires_at > pg_catalog.clock_timestamp() THEN PERFORM ${S}.fail('TICKET_STILL_VALID'", "AND false THEN PERFORM ${S}.fail('TICKET_STILL_VALID'", 1],
+  ["SQL: a ticket that is still valid is given up on a gate's word (guard trigger)", DDL, "OLD.state = 'AUTHORIZED' AND NEW.state = 'ATTEMPTED' AND OLD.ticket_expires_at > clock_timestamp()", "false", 1],
+  ["SQL: a new ticket may expire before the bound already held (advance)", DDL, "IF d.ticket_expires_at IS NOT NULL AND p_ticket_expires < d.ticket_expires_at THEN", "IF false THEN", 1],
+  ["SQL: a new ticket may expire before the bound already held (guard trigger)", DDL, "NEW.state = 'AUTHORIZED' AND NEW.generation = OLD.generation AND OLD.ticket_expires_at IS NOT NULL AND NEW.ticket_expires_at < OLD.ticket_expires_at", "false", 1],
+  ["SQL: a zone-less readAt is accepted by the step", DDL, "IF p_detail->'readAt' IS NOT NULL AND (", "IF false AND (", 1],
+  ["SQL: a readAt that is not a string is accepted by the step", DDL, "pg_catalog.jsonb_typeof(p_detail->'readAt') <> 'string' OR ", "", 1],
+  ["SQL: generation_blockers reads a zone-less readAt in the session's time zone", DDL, "      AND (o.detail->>'readAt') ~ '${INSTANT_RE}'\n", "", 1],
+  ["SQL: a zone-less ticket expiry is accepted", DDL, "(p_ticket->>'expiresAt') !~ '${INSTANT_RE}' OR ", "", 1],
+  ["json: an inherited toJSON is accepted", CJ, "if (\"toJSON\" in value) fail(", "if (false as boolean) fail(", 1],
   // ---- cycle 2: canonical JSON
   ["json: an own toJSON property is accepted", CJ, "if (key === \"toJSON\") fail(", "if (false as boolean) fail(", 1],
   ["json: -0 is accepted by the profile (serializer unchanged)", CJ, "if (Object.is(value, -0)) fail(\"-0 is refused\");", "", 1],

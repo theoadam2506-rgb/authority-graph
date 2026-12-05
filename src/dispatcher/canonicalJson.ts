@@ -6,7 +6,7 @@
  *  - `canonicalize` is what the dispatcher uses everywhere: the profile first, then `jcsSerialize`. The profile REFUSES what Authority's `canonicalizeToolArguments` refuses (src/domain/canonicalJson.ts):
  *    -0, NaN, Infinity, integers that are not safe integers (so 1e21 and 2^53 are refused, 0.5 and 1.5e-7 are accepted), nesting deeper than 64, circular references, undefined, functions, symbols,
  *    BigInt, class instances, sparse arrays, accessors, hidden or symbol-keyed properties; and, which Authority does NOT check, two NARROWINGS: strings or keys with a lone surrogate (not valid I-JSON), and ANY
- *    own property named `toJSON` (at any depth): Authority's library falls back to JSON.stringify for such objects (insertion order, no key sorting: not RFC 8785, and two equal objects can get different digests).
+ *    property named `toJSON`, own or inherited, (at any depth): Authority's library falls back to JSON.stringify for such objects (insertion order, no key sorting: not RFC 8785, and two equal objects can get different digests).
  *    The profile is therefore NARROWER than RFC 8785 and than Authority's acceptance. For every value it ACCEPTS, Authority produces the same text and digest (differential tests, with toJSON keys, integer-like keys
  *    and insertion-order variations in the corpus); for a value it refuses on those two grounds Authority may accept, and on `toJSON` Authority's own output is order dependent. It is not a second convention,
  *    and it is NOT a claim of equivalence with Authority for every input.
@@ -71,6 +71,8 @@ function assertProfile(value: unknown, depth: number, seen: Set<object>): void {
   if (seen.has(value)) fail("circular reference");
   seen.add(value);
   if (Object.getOwnPropertySymbols(value).length > 0) fail("symbol keys are refused");
+  // Authority tests `object.toJSON != null`, which also sees an INHERITED property (a polluted Object.prototype or Array.prototype): any `toJSON` visible on the object, own or inherited, is refused.
+  if ("toJSON" in value) fail("a toJSON property, own or inherited, is refused (Authority does not canonicalize such objects as RFC 8785)");
   const descriptors = Object.getOwnPropertyDescriptors(value);
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {

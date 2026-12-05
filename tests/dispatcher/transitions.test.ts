@@ -64,7 +64,7 @@ d("the transition table", () => {
         const claim = live
           ? { claim_worker_id: "w-t", claim_token_hash: "a".repeat(64), claim_epoch: 1, lease_expires_at: new Date(Date.now() + 600_000), claim_released: false }
           : { claim_worker_id: "w-t", claim_token_hash: "a".repeat(64), claim_epoch: 1, lease_expires_at: new Date(Date.now() - 1000), claim_released: true };
-        await h.forceState(dl.eventId, from, { ...claim, ticket: null, ticket_expires_at: null, decision_sequence: null, block_reason: null, ...patchFor(from, actionId), version: 100 });
+        await h.forceState(dl.eventId, from, { ...claim, ticket: null, ticket_expires_at: null, decision_sequence: null, block_reason: null, ...patchFor(from, actionId), ...(from === "AUTHORIZED" ? { ticket_expires_at: new Date(Date.now() - 60_000) } : {}), version: 100 }); // an AUTHORIZED ticket is EXPIRED here: giving up a valid one is refused by F1 (tested separately)
         const extra = to === "AUTHORIZED" || ["REDEEM_UNKNOWN", "REDEEMED", "REDEEMED_BLOCKED", "EFFECT_STARTED", "EFFECT_CONFIRMED", "EFFECT_REFUSED", "EFFECT_UNCERTAIN", "REPORTED", "DONE"].includes(to)
           ? `, ticket = COALESCE(ticket, '${JSON.stringify(TICKET_FIELDS(actionId))}'::jsonb), ticket_expires_at = COALESCE(ticket_expires_at, now() + interval '10 minutes'), decision_sequence = COALESCE(decision_sequence, 7)` : "";
         const block = to === "BLOCKED" ? ", block_reason = 'SOME_REASON'" : ", block_reason = NULL";

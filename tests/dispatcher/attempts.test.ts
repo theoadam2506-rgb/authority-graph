@@ -39,6 +39,7 @@ d("attempts and recoverable paths", () => {
 
   it("a NEW TICKET after expiry: AUTHORIZED goes back to ATTEMPTED on a gate that says the ticket expired, Authority is asked again (attempt 2), and the new ticket replaces the old one", async () => {
     const { c, eventId, actionId } = await fresh("AUTHORIZED");
+    await h.ageTicket(eventId, 1000); // the database says the ticket expired (a gate that merely SAYS so is not enough: see the F1 tests below)
     await h.step(c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "TICKET_EXPIRED" });
     expect((await h.advance(c, "ATTEMPTED")).rows[0].out_state).toBe("ATTEMPTED");
     await h.step(c, "AUTHORIZE", "INTENT", "PENDING");
@@ -230,5 +231,46 @@ d("attempts and recoverable paths", () => {
       await h.owner.query(`INSERT INTO ${h.schema}.steps (event_id, seq, generation, kind, attempt, phase, outcome, detail, prev_hash, hash) VALUES ($1, $2, 1, $3, 1, 'INTENT', 'PENDING', '{}', $4, $5)`, [x.eventId, t.seq + 1, kind, t.hash, "0".repeat(64)]);
       expect(await code(h.call("operator", "bump_generation", [x.eventId, "ops-1", "a reason that is long enough", { basis: "read" }])), `a raw ${kind} step`).toBe("REDEMPTION_OR_EFFECT_ON_RECORD");
     }
+  });
+
+  // ---- F1 (cold review 2): a ticket that is still redeemable is never given up, and the expiry bound of a generation only grows
+  it("F1: a GATE that CLAIMS the ticket expired changes nothing while PostgreSQL considers the ticket valid (TICKET_STILL_VALID); the ticket stays redeemable and its expiry is untouched", async () => {
+    const { c, eventId } = await fresh("AUTHORIZED");
+    await h.step(c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "TICKET_EXPIRED" }); // a lying worker
+    const before = (await h.owner.query(`SELECT ticket_expires_at, ticket, version FROM ${h.schema}.deliveries WHERE event_id = $1`, [eventId])).rows[0];
+    expect(await code(h.advance(c, "ATTEMPTED"))).toBe("TICKET_STILL_VALID");
+    const after = (await h.owner.query(`SELECT ticket_expires_at, ticket, version, state FROM ${h.schema}.deliveries WHERE event_id = $1`, [eventId])).rows[0];
+    expect(after.state).toBe("AUTHORIZED");
+    expect(after.ticket_expires_at).toEqual(before.ticket_expires_at);
+    expect(after.ticket).toEqual(before.ticket);
+    expect(after.version).toBe(before.version);
+    // the PoC of the review: the replacement ticket (that would expire earlier) cannot be installed either, so the window W is always measured from the LATEST expiry
+    expect(await state(eventId)).toBe("AUTHORIZED");
+    // and no generation can be bumped from AUTHORIZED
+    expect(await code(h.call("operator", "bump_generation", [eventId, "ops-1", "a reason that is long enough", { basis: "x" }]))).not.toBe("NO_ERROR");
+  });
+
+  it("F1 (second layer): the guard trigger refuses AUTHORIZED -> ATTEMPTED while the ticket is valid, and a raw replacement of the ticket by one that expires earlier, even for the table owner", async () => {
+    const { eventId } = await fresh("AUTHORIZED");
+    const msg = async (sql: string, params: unknown[]): Promise<string> => h.owner.query(sql, params).then(() => "ok", (e: Error) => e.message);
+    expect(await msg(`UPDATE ${h.schema}.deliveries SET state = 'ATTEMPTED', version = version + 1 WHERE event_id = $1`, [eventId])).toMatch(/has not expired/);
+    // an expired ticket may be given up (control) ...
+    await h.ageTicket(eventId, 1000);
+    expect(await msg(`UPDATE ${h.schema}.deliveries SET state = 'ATTEMPTED', version = version + 1 WHERE event_id = $1`, [eventId])).toBe("ok");
+    // ... and a later ticket that expires BEFORE the bound already held is refused (the bound only grows)
+    await h.forceState(eventId, "ATTEMPTED", { ticket_expires_at: new Date(Date.now() + 3_600_000) });
+    expect(await msg(`UPDATE ${h.schema}.deliveries SET state = 'AUTHORIZED', ticket = '{}'::jsonb, ticket_expires_at = now() + interval '5 minutes', decision_sequence = 1, version = version + 1 WHERE event_id = $1`, [eventId])).toMatch(/only grows/);
+  });
+
+  it("F1: advance refuses a replacement ticket that expires before the bound this generation already held (TICKET_EXPIRY_REGRESSED), whatever the history that produced that bound", async () => {
+    const { c, eventId, actionId } = await fresh("AUTHORIZED");
+    await h.ageTicket(eventId, 1000);
+    await h.step(c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "TICKET_EXPIRED" });
+    await h.advance(c, "ATTEMPTED");
+    await h.step(c, "AUTHORIZE", "INTENT", "PENDING");
+    await h.step(c, "AUTHORIZE", "RESULT", "DEFINITE_OK", { status: "AUTHORIZED" });
+    await h.forceState(eventId, "ATTEMPTED", { ticket_expires_at: new Date(Date.now() + 3_600_000) }); // a bound further in the future than the new ticket
+    expect(await code(h.advance(c, "AUTHORIZED", ticketFor(actionId, { expiresAt: new Date(Date.now() + 600_000) })))).toBe("TICKET_EXPIRY_REGRESSED");
+    expect(await code(h.advance(c, "AUTHORIZED", ticketFor(actionId, { expiresAt: new Date(Date.now() + 7_200_000) })))).toBe("NO_ERROR");
   });
 });

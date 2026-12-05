@@ -244,7 +244,8 @@ d("evidence, steps and the journal", () => {
   });
 
   it("ticket expiry sends AUTHORIZED back to ATTEMPTED (same action id) only on a gate observation that says so", async () => {
-    const { c } = await fresh("AUTHORIZED");
+    const { c, eventId } = await fresh("AUTHORIZED");
+    await h.ageTicket(eventId, 1000); // the database says it expired; the evidence is the second condition
     expect(await code(h.advance(c, "ATTEMPTED"))).toBe("NO_EVIDENCE");
     await h.step(c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "OK" });
     expect(await code(h.advance(c, "ATTEMPTED"))).toBe("NO_EVIDENCE");
@@ -325,6 +326,54 @@ d("evidence, steps and the journal", () => {
   };
   const bump = (eventId: string): Promise<string> => code(h.call("operator", "bump_generation", [eventId, "ops-1", "a reason that is long enough", { basis: "operator read the journal twice, window elapsed" }]));
 
+  it("F2: readAt is an ISO 8601 instant WITH an explicit zone (Z or an offset); a zone-less or odd string is refused at the step, and the same journal gives the same answer in every session TimeZone", async () => {
+    for (const [name, readAt] of [["zone-less", "2026-01-01T10:00:00"], ["space instead of T", "2026-01-01 10:00:00Z"], ["date only", "2026-01-01"], ["words", "yesterday-ish"], ["number", 1767261600000], ["null", null], ["zone name", "2026-01-01T10:00:00 Europe/Paris"]] as [string, unknown][]) {
+      const x = await fresh("AUTHORIZED");
+      expect(await code(h.step(x.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", { verdict: "ABSENT_ESTABLISHED", complete: true, continuous: true, readAt })), name).toBe("INVALID_INPUT");
+    }
+    const x = await fresh("AUTHORIZED");
+    await h.step(x.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", { verdict: "ABSENT_NOT_ESTABLISHED", readAt: "2026-01-01T10:00:00.123456+05:30" }); // an offset is fine
+    // the same observation, expressed with Z, with an offset, and read under very different session time zones
+    for (const zoned of [(d: Date) => d.toISOString(), (d: Date) => new Date(d.getTime() + 5 * 3_600_000).toISOString().replace("Z", "+05:00"), (d: Date) => new Date(d.getTime() - 11 * 3_600_000).toISOString().replace("Z", "-11:00")]) {
+      const g = await reconcile(() => absentEstablished(new Date(), { readAt: zoned(new Date()) }));
+      for (const tz of ["UTC", "Etc/GMT-14", "Etc/GMT+12", "America/Los_Angeles", "Asia/Kolkata"]) {
+        const cl = await h.owner.connect();
+        try {
+          await cl.query(`SET TimeZone = '${tz}'`); await cl.query("SET DateStyle = 'SQL, DMY'");
+          expect((await cl.query(`SELECT ${h.schema}.generation_blockers($1) b`, [g.eventId])).rows[0].b, `${zoned.toString().slice(0, 40)} under ${tz}`).toBeNull();
+        } finally { await cl.query("RESET ALL").catch(() => undefined); cl.release(); }
+      }
+    }
+  });
+
+  it("F2 (second layer): generation_blockers itself refuses a zone-less readAt that a raw write put in the journal (it would be read in the session's zone), in every zone", async () => {
+    const g = await reconcile(() => absentEstablished());
+    const cl = await h.owner.connect();
+    try {
+      await cl.query("BEGIN"); await cl.query("SET LOCAL session_replication_role = replica");
+      await cl.query(`UPDATE ${h.schema}.steps SET detail = jsonb_set(detail, '{readAt}', to_jsonb(to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'))) WHERE event_id = $1 AND kind = 'JOURNAL_OBSERVATION'`, [g.eventId]);
+      await cl.query("COMMIT");
+    } finally { cl.release(); }
+    const ctl = await h.owner.connect(); // control: with a zone (Z) the very same instant is accepted, so only the missing zone is what the answer depends on
+    try { await ctl.query("BEGIN"); await ctl.query("SET LOCAL session_replication_role = replica"); await ctl.query(`UPDATE ${h.schema}.steps SET detail = jsonb_set(detail, '{readAt}', to_jsonb(to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || 'Z')) WHERE event_id = $1 AND kind = 'JOURNAL_OBSERVATION'`, [g.eventId]); await ctl.query("COMMIT");
+      await ctl.query("SET TimeZone = 'UTC'"); expect((await ctl.query(`SELECT ${h.schema}.generation_blockers($1) b`, [g.eventId])).rows[0].b).toBeNull();
+      await ctl.query("BEGIN"); await ctl.query("SET LOCAL session_replication_role = replica"); await ctl.query(`UPDATE ${h.schema}.steps SET detail = jsonb_set(detail, '{readAt}', to_jsonb(to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'))) WHERE event_id = $1 AND kind = 'JOURNAL_OBSERVATION'`, [g.eventId]); await ctl.query("COMMIT");
+    } finally { await ctl.query("RESET ALL").catch(() => undefined); ctl.release(); }
+    for (const tz of ["UTC", "Etc/GMT-14", "Etc/GMT+12"]) {
+      const c2 = await h.owner.connect();
+      try { await c2.query(`SET TimeZone = '${tz}'`); expect((await c2.query(`SELECT ${h.schema}.generation_blockers($1) b`, [g.eventId])).rows[0].b, tz).toBe("NON_REDEMPTION_NOT_ESTABLISHED"); } finally { await c2.query("RESET ALL").catch(() => undefined); c2.release(); }
+    }
+  });
+
+  it("F2: the ticket's expiresAt is an ISO instant with an explicit zone as well (a zone-less expiry is refused)", async () => {
+    const x = await fresh("ATTEMPTED");
+    await h.step(x.c, "AUTHORIZE", "INTENT", "PENDING"); await h.step(x.c, "AUTHORIZE", "RESULT", "DEFINITE_OK", { status: "AUTHORIZED" });
+    const t = ticketFor(x.actionId);
+    const zoneless = { ...t, ticket: { ...t.ticket, expiresAt: t.ticketExpires.toISOString().replace("Z", "") } };
+    expect(await code(h.advance(x.c, "AUTHORIZED", zoneless))).toBe("TICKET_MISMATCH");
+    expect(await code(h.advance(x.c, "AUTHORIZED", t))).toBe("NO_ERROR");
+  });
+
   it("GENERATION: a read dated BEFORE the redemption intent never establishes an absence, even when it is recorded after the intent and long after the ticket expired (the database does not forbid a late intent, so this clause is not redundant with the window)", async () => {
     const x = await fresh("AUTHORIZED");
     await h.ageTicket(x.eventId, 2 * 3_600_000); // expired 2 hours ago: a read taken now already satisfies the window W (1 hour)
@@ -355,7 +404,7 @@ d("evidence, steps and the journal", () => {
     expect(await bump(weak.eventId), "an absence that is NOT established").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
     for (const [name, obs, ageMs] of [
       ["incomplete read", () => absentEstablished(new Date(), { complete: false }), undefined], ["discontinuous journal", () => absentEstablished(new Date(), { continuous: false }), undefined],
-      ["no readAt", () => { const o = absentEstablished(); delete o["readAt"]; return o; }, undefined], ["unparsable readAt", () => absentEstablished(new Date(), { readAt: "yesterday-ish" }), undefined],
+      ["no readAt", () => { const o = absentEstablished(); delete o["readAt"]; return o; }, undefined], 
       ["readAt in the FUTURE of the step", () => absentEstablished(new Date(Date.now() + 3_600_000)), undefined],
       ["read BEFORE the window elapsed (ticket expired 30 minutes ago, W is 1 hour)", () => absentEstablished(), 30 * 60_000],
     ] as [string, Record<string, unknown> | (() => Record<string, unknown>), number | undefined][]) {
