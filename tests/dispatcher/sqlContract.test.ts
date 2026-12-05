@@ -325,6 +325,29 @@ d("evidence, steps and the journal", () => {
   };
   const bump = (eventId: string): Promise<string> => code(h.call("operator", "bump_generation", [eventId, "ops-1", "a reason that is long enough", { basis: "operator read the journal twice, window elapsed" }]));
 
+  it("GENERATION: a read dated BEFORE the redemption intent never establishes an absence, even when it is recorded after the intent and long after the ticket expired (the database does not forbid a late intent, so this clause is not redundant with the window)", async () => {
+    const x = await fresh("AUTHORIZED");
+    await h.ageTicket(x.eventId, 2 * 3_600_000); // expired 2 hours ago: a read taken now already satisfies the window W (1 hour)
+    const early = absentEstablished(new Date());
+    await sleep(50);
+    await h.step(x.c, "REDEEM", "INTENT", "PENDING"); // the intent comes AFTER the read
+    await h.step(x.c, "REDEEM", "RESULT", "UNKNOWN", { status: "UNKNOWN_OUTCOME" });
+    await h.advance(x.c, "REDEEM_UNKNOWN");
+    await h.step(x.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", early); // recorded after the intent, but READ before it
+    await h.advance(x.c, "NEEDS_RECONCILIATION", { reason: "REDEEM_UNKNOWN_ABSENCE" });
+    await h.call("worker", "release_delivery_claim", [x.c.eventId, x.c.workerId, x.c.epoch, x.c.token]);
+    expect(await bump(x.eventId)).toBe("NON_REDEMPTION_NOT_ESTABLISHED");
+    const ok = await fresh("AUTHORIZED");
+    await h.ageTicket(ok.eventId, 2 * 3_600_000);
+    await h.step(ok.c, "REDEEM", "INTENT", "PENDING");
+    await h.step(ok.c, "REDEEM", "RESULT", "UNKNOWN", { status: "UNKNOWN_OUTCOME" });
+    await h.advance(ok.c, "REDEEM_UNKNOWN");
+    await h.step(ok.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", absentEstablished(new Date()));
+    await h.advance(ok.c, "NEEDS_RECONCILIATION", { reason: "REDEEM_UNKNOWN_ABSENCE" });
+    await h.call("worker", "release_delivery_claim", [ok.c.eventId, ok.c.workerId, ok.c.epoch, ok.c.token]);
+    expect(await bump(ok.eventId), "control: the same shape with a read taken after the intent is accepted").toBe("NO_ERROR");
+  });
+
   it("GENERATION: never on the mere absence of a redemption event. It needs an ESTABLISHED absence on record (complete, continuous, read after the window, after the redemption intent) AND an operator decision with evidence; the idempotency key does not change", async () => {
     const none = await reconcile(undefined);
     expect(await bump(none.eventId), "no observation at all").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
