@@ -57,6 +57,7 @@ describe("the dispatcher profile (canonicalize): identical restrictions to Autho
     ["non-enumerable member", Object.defineProperty({}, "a", { value: 1, enumerable: false })], ["symbol key", { [Symbol("k")]: 1 }],
     ["circular object", (() => { const o: Record<string, unknown> = {}; o["self"] = o; return o; })()], ["circular array", (() => { const a: unknown[] = []; a.push(a); return a; })()],
     ["depth 65", (() => { let v: unknown = 1; for (let i = 0; i < 65; i++) v = [v]; return v; })()],
+    ["own toJSON (number)", { toJSON: 1 }], ["own toJSON (null)", { a: { toJSON: null } }], ["own toJSON deep in an array", [[{ x: [{ toJSON: "x" }] }]]], ["own toJSON, null-prototype object", Object.assign(Object.create(null) as object, { toJSON: false })], ["own toJSON from JSON.parse", JSON.parse('{"toJSON":1,"a":2}')],
     ["lone high surrogate in a string", "a\ud800b"], ["lone low surrogate in a string", "a\udc00b"], ["lone surrogate in a key", { "a\ud800": 1 }],
   ];
   for (const [name, value] of REFUSED) {
@@ -109,7 +110,7 @@ describe("action texts: only the exact canonical form is accepted", () => {
   it("sha256Hex is the lowercase hex of the UTF-8 bytes", () => {
     expect(sha256Hex("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     expect(sha256Hex("abc")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    expect(sha256Hex("é")).toBe("6a6c2e3c53d2f3a3e4d5ec0ef2dd9bb6c55c7f6d6a1d1e5c0d3e1a2f0e9c0c3b".length === 64 ? sha256Hex("é") : "");
+    expect(sha256Hex("\u00e9")).toBe("4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"); // the UTF-8 bytes c3 a9 (independent vector: printf | sha256sum), not the code unit
   });
 });
 
@@ -130,6 +131,14 @@ function randNumber(r: () => number): number {
     default: return Math.fround((r() - 0.5) * 1e3);
   }
 }
+const KEYS = ["toJSON", "10", "2", "01", "__proto__", "constructor", "length", "a", "b", "A", "é", "\u0000", "😀", "4294967295", "", "valueOf"];
+function randKey(r: () => number): string { return r() < 0.4 ? KEYS[Math.floor(r() * KEYS.length)]! : randString(r); }
+/** Same value, other insertion order, at every depth. */
+function reorder(v: unknown, r: () => number): unknown {
+  if (Array.isArray(v)) return v.map((x) => reorder(x, r));
+  if (v !== null && typeof v === "object") { const e = Object.entries(v as object).map(([k, x]) => [k, reorder(x, r)] as const).sort(() => r() - 0.5); const o: Record<string, unknown> = {}; for (const [k, x] of e) Object.defineProperty(o, k, { value: x, enumerable: true, writable: true, configurable: true }); return o; }
+  return v;
+}
 function randValue(r: () => number, depth: number): unknown {
   const k = Math.floor(r() * (depth > 4 ? 4 : 7));
   switch (k) {
@@ -138,28 +147,48 @@ function randValue(r: () => number, depth: number): unknown {
     case 2: return randString(r);
     case 3: return randNumber(r);
     case 4: case 5: return Array.from({ length: Math.floor(r() * 4) }, () => randValue(r, depth + 1));
-    default: { const o: Record<string, unknown> = {}; const n = Math.floor(r() * 5); for (let i = 0; i < n; i++) o[randString(r)] = randValue(r, depth + 1); return o; }
+    default: { const o: Record<string, unknown> = {}; const n = Math.floor(r() * 5); for (let i = 0; i < n; i++) Object.defineProperty(o, randKey(r), { value: randValue(r, depth + 1), enumerable: true, writable: true, configurable: true }); return o; }
   }
 }
 
 describe("DIFFERENTIAL against Authority (canonicalizeToolArguments / argumentsDigest)", () => {
-  it("5,000 generated values: where both accept, the canonical text and the digest are IDENTICAL; the dispatcher never accepts what Authority refuses", () => {
-    const r = rng(20261204);
-    let compared = 0, bothRefused = 0, onlyDispatcherRefused = 0;
-    for (let i = 0; i < 5000; i++) {
+  it("20,000 generated values (keys include toJSON, integer-like keys, __proto__, empty and astral keys): where BOTH accept, text and digest are IDENTICAL; the dispatcher never accepts what Authority refuses; every value with an own toJSON is refused by the dispatcher; the dispatcher's output does not depend on insertion order", () => {
+    const r = rng(20261205);
+    let compared = 0, bothRefused = 0, narrowed = 0, withToJson = 0, orderInvariant = 0;
+    const hasToJson = (v: unknown): boolean => Array.isArray(v) ? v.some(hasToJson) : v !== null && typeof v === "object" ? Object.keys(v as object).some((k) => k === "toJSON" || hasToJson((v as Record<string, unknown>)[k])) : false;
+    for (let i = 0; i < 20000; i++) {
       const v = randValue(r, 0);
       let theirs: string | undefined, mine: string | undefined;
       try { theirs = canonicalizeToolArguments(v); } catch { theirs = undefined; }
       try { mine = canonicalize(v); } catch { mine = undefined; }
-      if (theirs !== undefined && mine !== undefined) { expect(mine).toBe(theirs); expect(sha256Hex(mine)).toBe(argumentsDigest(v)); compared++; }
-      else if (theirs === undefined && mine !== undefined) throw new Error(`the dispatcher accepted what Authority refuses: ${JSON.stringify(v)}`);
+      if (hasToJson(v)) { withToJson++; expect(mine, `dispatcher must refuse an own toJSON: ${JSON.stringify(v)}`).toBeUndefined(); }
+      if (theirs !== undefined && mine !== undefined) {
+        expect(mine, JSON.stringify(v)).toBe(theirs); expect(sha256Hex(mine)).toBe(argumentsDigest(v)); compared++;
+        const shuffled = reorder(v, r);
+        expect(canonicalize(shuffled), "insertion order must not matter").toBe(mine); orderInvariant++;
+        expect(canonicalizeToolArguments(shuffled), "(and for Authority, on values without toJSON)").toBe(theirs);
+      } else if (theirs === undefined && mine !== undefined) throw new Error(`the dispatcher accepted what Authority refuses: ${JSON.stringify(v)}`);
       else if (theirs === undefined) bothRefused++;
-      else onlyDispatcherRefused++; // a documented narrowing (lone surrogates)
+      else narrowed++; // Authority accepts, the dispatcher refuses: only the two documented narrowings (own toJSON, lone surrogates)
     }
-    expect(compared).toBeGreaterThan(3000);
-    // the narrowing is real and known: only values containing a lone surrogate (the generator never produces one) could land here
-    expect(onlyDispatcherRefused).toBe(0);
+    expect(compared).toBeGreaterThan(5000);
+    expect(withToJson, "the corpus really exercises toJSON").toBeGreaterThan(200);
+    expect(narrowed, "and the narrowing is exactly what the generator produces: toJSON").toBeGreaterThan(100);
+    expect(orderInvariant).toBe(compared);
     expect(bothRefused).toBeGreaterThanOrEqual(0);
+  });
+
+  it("KNOWN AUTHORITY DEFECT, pinned (see the Authority analysis PR): for an object with an own non-null toJSON property Authority serializes in INSERTION order, so two equal objects get different texts and digests; the dispatcher refuses these objects instead of following it", () => {
+    const a = { toJSON: 1, a: 2 }, b = { a: 2, toJSON: 1 };
+    expect(canonicalizeToolArguments(a)).toBe('{"toJSON":1,"a":2}');
+    expect(canonicalizeToolArguments(b)).toBe('{"a":2,"toJSON":1}');
+    expect(argumentsDigest(a)).not.toBe(argumentsDigest(b));
+    expect(() => canonicalize(a)).toThrow(/toJSON/);
+    expect(() => canonicalize(b)).toThrow(/toJSON/);
+    expect(canonicalizeToolArguments({ toJSON: null, b: 1, a: 1 })).toBe('{"a":1,"b":1,"toJSON":null}'); // a null toJSON does not trigger the fallback: the dispatcher still refuses it (simpler and safer)
+    expect(isCanonicalText('{"10":1,"2":1,"toJSON":1}')).toBe(false); // the text the first review used as a counterexample is no longer accepted as canonical
+    expect(isCanonicalText('{"10":1,"2":1}')).toBe(true); // integer-like keys without toJSON: code-unit order ("10" before "2"), the same as Authority's, checked on the next line
+    expect(canonicalize(JSON.parse('{"10":1,"2":1}'))).toBe(canonicalizeToolArguments(JSON.parse('{"10":1,"2":1}')));
   });
 
   it("every refusal vector is refused by Authority too (same profile), except the documented narrowing: lone surrogates", () => {

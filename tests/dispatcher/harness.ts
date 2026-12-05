@@ -45,6 +45,8 @@ export interface DispatcherHarness {
   forceExpire(eventId: string): Promise<void>;
   /** Test-only: puts a delivery in a state with whatever columns that state needs, bypassing the guards (superuser, replication role). */
   forceState(eventId: string, state: string, patch?: Record<string, unknown>): Promise<void>;
+  /** Test-only: moves the expiry of the delivery's ticket to `ms` milliseconds in the past (the journal window W is counted from it): stands for time that has passed. */
+  ageTicket(eventId: string, ms: number): Promise<void>;
   /** Drives a freshly claimed delivery through the LEGITIMATE steps to `target` (a state of the happy path), returning the ticket it used. */
   drive(c: Claim, target: string): Promise<{ actionId: string }>;
   close(): Promise<void>;
@@ -135,6 +137,14 @@ export async function dispatcherHarness(label: string, options: { journalWindowM
         await c.query("COMMIT");
       } catch (e) { await c.query("ROLLBACK").catch(() => undefined); throw e; } finally { c.release(); }
     },
+    async ageTicket(eventId, ms) {
+      const c = await owner.connect();
+      try {
+        await c.query("BEGIN"); await c.query("SET LOCAL session_replication_role = replica");
+        await c.query(`UPDATE ${schema}.deliveries SET ticket_expires_at = clock_timestamp() - ($2 || ' milliseconds')::interval WHERE event_id = $1`, [eventId, String(ms)]);
+        await c.query("COMMIT");
+      } finally { c.release(); }
+    },
     async drive(c, target) {
       const order = ["VERIFIED", "ATTEMPTED", "AUTHORIZED", "REDEEMED", "EFFECT_STARTED", "EFFECT_CONFIRMED", "REPORTED", "DONE"];
       if (!order.includes(target)) throw new Error(`cannot drive to ${target}`);
@@ -143,12 +153,12 @@ export async function dispatcherHarness(label: string, options: { journalWindowM
       for (const to of order) {
         if (to === "VERIFIED") { await h.step(c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "OK" }); await h.advance(c, "VERIFIED"); }
         if (to === "ATTEMPTED") { await h.step(c, "OUTBOX_ATTEMPT", "INTENT", "PENDING"); await h.step(c, "OUTBOX_ATTEMPT", "RESULT", "DEFINITE_OK", { attempts: 1 }); await h.advance(c, "ATTEMPTED"); }
-        if (to === "AUTHORIZED") { await h.step(c, "AUTHORIZE", "INTENT", "PENDING"); await h.step(c, "AUTHORIZE", "RESULT", "DEFINITE_OK", { status: "AUTHORIZED" }); await h.advance(c, "AUTHORIZED", { ticket: TICKET_FIELDS(actionId), ticketExpires: new Date(Date.now() + 600_000), decisionSequence: 7 }); }
+        if (to === "AUTHORIZED") { await h.step(c, "AUTHORIZE", "INTENT", "PENDING"); await h.step(c, "AUTHORIZE", "RESULT", "DEFINITE_OK", { status: "AUTHORIZED" }); await h.advance(c, "AUTHORIZED", { ...ticketFor(actionId) }); }
         if (to === "REDEEMED") { await h.step(c, "REDEEM", "INTENT", "PENDING"); await h.step(c, "REDEEM", "RESULT", "DEFINITE_OK", { status: "REDEEMED" }); await h.advance(c, "REDEEMED"); }
         if (to === "EFFECT_STARTED") { await h.step(c, "EFFECT", "INTENT", "PENDING"); await h.advance(c, "EFFECT_STARTED"); }
         if (to === "EFFECT_CONFIRMED") { await h.step(c, "EFFECT", "RESULT", "DEFINITE_OK", { receipt: "r-1" }); await h.advance(c, "EFFECT_CONFIRMED"); }
         if (to === "REPORTED") { await h.step(c, "REPORT", "INTENT", "PENDING"); await h.step(c, "REPORT", "RESULT", "DEFINITE_OK"); await h.advance(c, "REPORTED"); }
-        if (to === "DONE") { await h.step(c, "OUTBOX_MARK", "INTENT", "PENDING", { action: "DISPATCHED" }); await h.step(c, "OUTBOX_MARK", "RESULT", "DEFINITE_OK", { action: "DISPATCHED" }); await h.advance(c, "DONE"); }
+        if (to === "DONE") { await h.step(c, "DISPATCH_MARK", "INTENT", "PENDING"); await h.step(c, "DISPATCH_MARK", "RESULT", "DEFINITE_OK"); await h.advance(c, "DONE"); }
         if (to === target) return { actionId };
       }
       return { actionId };
@@ -164,6 +174,14 @@ export async function dispatcherHarness(label: string, options: { journalWindowM
 export const TICKET_FIELDS = (actionId: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   capabilityId: "cap-1", actionId, agentId: "agent-1", enforcementPointId: ENFORCEMENT_POINT, expiresAt: new Date(Date.now() + 600_000).toISOString(), fingerprint: "f".repeat(16), decisionSequence: 7, grantedChain: [], ...extra,
 });
+/** The ticket as Authority would return it, with the three values the database cross-checks (expiry, decision sequence, agent) consistent. */
+export function ticketFor(actionId: string, over: { agentId?: string; expiresAt?: Date; decisionSequence?: number; fields?: Record<string, unknown> } = {}): { ticket: Record<string, unknown>; ticketExpires: Date; decisionSequence: number } {
+  const expiresAt = over.expiresAt ?? new Date(Date.now() + 600_000);
+  const decisionSequence = over.decisionSequence ?? 7;
+  return { ticket: TICKET_FIELDS(actionId, { agentId: over.agentId ?? "agent-1", expiresAt: expiresAt.toISOString(), decisionSequence, ...(over.fields ?? {}) }), ticketExpires: expiresAt, decisionSequence };
+}
+/** A journal observation that ESTABLISHES the absence of a redemption (complete, continuous, read at a stated time). */
+export const absentEstablished = (readAt: Date = new Date(), extra: Record<string, unknown> = {}): Record<string, unknown> => ({ verdict: "ABSENT_ESTABLISHED", complete: true, continuous: true, highestSequence: 41, events: 41, readAt: readAt.toISOString(), ...extra });
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 export async function code(p: Promise<unknown>): Promise<string> {
   try { await p; } catch (e) { const err = e as { code?: string; detail?: string; message: string }; return err.code === "CR001" ? (err.detail ?? "CR001") : `${err.code ?? "ERR"}:${err.message}`; }

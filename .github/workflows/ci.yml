@@ -161,6 +161,7 @@ jobs:
           tests/dispatcher/hostileRoles.test.ts
           tests/dispatcher/install.test.ts
           tests/dispatcher/killers.test.ts
+          tests/dispatcher/attempts.test.ts
           --reporter=default
           --reporter=json
           --outputFile.json=vitest-postgres.json

@@ -5,8 +5,11 @@
  *  - `jcsSerialize` is the pure RFC 8785 serializer (ECMAScript number formatting, UTF-16 code-unit key order, minimal string escapes). It accepts every finite number (and writes -0 as "0", as the RFC does).
  *  - `canonicalize` is what the dispatcher uses everywhere: the profile first, then `jcsSerialize`. The profile REFUSES what Authority's `canonicalizeToolArguments` refuses (src/domain/canonicalJson.ts):
  *    -0, NaN, Infinity, integers that are not safe integers (so 1e21 and 2^53 are refused, 0.5 and 1.5e-7 are accepted), nesting deeper than 64, circular references, undefined, functions, symbols,
- *    BigInt, class instances, sparse arrays, accessors, hidden or symbol-keyed properties; and, which Authority does NOT check, strings with a lone surrogate (not valid I-JSON / RFC 8785 input).
- *    The profile is therefore NARROWER than RFC 8785, never wider: a value accepted here is accepted by Authority and serialized to the same text (differential tests pin this). It is NOT a second convention.
+ *    BigInt, class instances, sparse arrays, accessors, hidden or symbol-keyed properties; and, which Authority does NOT check, two NARROWINGS: strings or keys with a lone surrogate (not valid I-JSON), and ANY
+ *    own property named `toJSON` (at any depth): Authority's library falls back to JSON.stringify for such objects (insertion order, no key sorting: not RFC 8785, and two equal objects can get different digests).
+ *    The profile is therefore NARROWER than RFC 8785 and than Authority's acceptance. For every value it ACCEPTS, Authority produces the same text and digest (differential tests, with toJSON keys, integer-like keys
+ *    and insertion-order variations in the corpus); for a value it refuses on those two grounds Authority may accept, and on `toJSON` Authority's own output is order dependent. It is not a second convention,
+ *    and it is NOT a claim of equivalence with Authority for every input.
  * `isCanonicalText` answers the only question the dispatcher asks of an action text: "is this text, byte for byte, the canonical form of the JSON value it denotes?". It parses with JSON.parse and compares
  * with the re-serialization, so a text with duplicate keys, a different key order, insignificant whitespace, "1.0", "1E3", "A" escapes, a BOM or any trailing data is NOT canonical.
  */
@@ -81,6 +84,9 @@ function assertProfile(value: unknown, depth: number, seen: Set<object>): void {
     if (proto !== Object.prototype && proto !== null) fail("only plain objects are accepted");
     for (const [key, d] of Object.entries(descriptors)) {
       assertWellFormed(key, "a key");
+      // Authority's canonicalization (json-canonicalize) falls back to JSON.stringify, in INSERTION order and unsorted, for any object with a non-null `toJSON` property: not RFC 8785, and two equal objects
+      // can get different digests. The dispatcher refuses such an own property, at any depth, rather than create a second convention or copy that behaviour.
+      if (key === "toJSON") fail("an own toJSON property is refused (Authority does not canonicalize such objects as RFC 8785)");
       if (!("value" in d) || !d.enumerable) fail("properties must be enumerable data properties");
       assertProfile(d.value, depth + 1, seen);
     }

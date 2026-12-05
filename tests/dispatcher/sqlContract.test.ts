@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { deriveActionId, deriveIdempotencyKey } from "../../src/dispatcher/ids.js";
-import { ENFORCEMENT_POINT, TICKET_FIELDS, actionFor, code, dispatcherHarness, databaseAvailable, newToken, sleep, type DispatcherHarness } from "./harness.js";
+import { ENFORCEMENT_POINT, TICKET_FIELDS, absentEstablished, actionFor, code, dispatcherHarness, databaseAvailable, newToken, sleep, ticketFor, type DispatcherHarness } from "./harness.js";
 
 const available = await databaseAvailable();
 const d = describe.skipIf(!available);
@@ -162,14 +162,14 @@ d("evidence, steps and the journal", () => {
     const { c, eventId } = await fresh("DONE");
     const row = (await h.owner.query(`SELECT state, version::int v, last_evidence_seq FROM ${h.schema}.deliveries WHERE event_id = $1`, [eventId])).rows[0];
     expect(row.state).toBe("DONE");
-    const steps = (await h.owner.query(`SELECT seq, generation, kind, phase, outcome, detail, prev_hash, hash FROM ${h.schema}.steps WHERE event_id = $1 ORDER BY seq`, [eventId])).rows;
+    const steps = (await h.owner.query(`SELECT seq, generation, kind, attempt, phase, outcome, detail, prev_hash, hash FROM ${h.schema}.steps WHERE event_id = $1 ORDER BY seq`, [eventId])).rows;
     expect(steps).toHaveLength(13); // one GATE, 2+2+2 brackets, EFFECT intent+result, REPORT 2, MARK 2 ... exactly the steps the drive wrote
     let prev = "0".repeat(64);
     for (const s of steps) {
       expect(s.prev_hash).toBe(prev);
       // jsonb::text spacing differs from JSON.stringify: recompute from the server's own text instead
       const text = (await h.owner.query(`SELECT detail::text t FROM ${h.schema}.steps WHERE event_id = $1 AND seq = $2`, [eventId, s.seq])).rows[0].t as string;
-      expect(s.hash).toBe(createHash("sha256").update(`${prev}|${eventId}|${s.seq}|${s.generation}|${s.kind}|${s.phase}|${s.outcome}|${text}`, "utf8").digest("hex"));
+      expect(s.hash).toBe(createHash("sha256").update(`${prev}|${eventId}|${s.seq}|${s.generation}|${s.kind}|${s.attempt}|${s.phase}|${s.outcome}|${text}`, "utf8").digest("hex"));
       prev = s.hash;
     }
     expect(await code(h.step(c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "OK" }))).not.toBe("NO_ERROR"); // DONE is final
@@ -192,7 +192,7 @@ d("evidence, steps and the journal", () => {
 
   it("an INTENT and a RESULT bracket an interaction: a RESULT without its INTENT is refused, a repeated INTENT/RESULT is the same step, a different RESULT is a STEP_CONFLICT", async () => {
     const { c } = await fresh("VERIFIED");
-    expect(await code(h.step(c, "OUTBOX_ATTEMPT", "RESULT", "DEFINITE_OK"))).toMatch(/RESULT needs the INTENT|P0001/);
+    expect(await code(h.step(c, "OUTBOX_ATTEMPT", "RESULT", "DEFINITE_OK"))).toBe("NO_INTENT");
     const i1 = await h.step(c, "OUTBOX_ATTEMPT", "INTENT", "PENDING");
     expect(await h.step(c, "OUTBOX_ATTEMPT", "INTENT", "PENDING")).toBe(i1);
     const r1 = await h.step(c, "OUTBOX_ATTEMPT", "RESULT", "DEFINITE_OK", { attempts: 1 });
@@ -218,15 +218,21 @@ d("evidence, steps and the journal", () => {
     await h.step(c, "AUTHORIZE", "INTENT", "PENDING");
     await h.step(c, "AUTHORIZE", "RESULT", "DEFINITE_OK", { status: "AUTHORIZED" });
     const future = new Date(Date.now() + 600_000);
-    const bad: [string, Record<string, unknown> | undefined, Date | undefined, string][] = [
-      ["no ticket", undefined, future, "INVALID_TICKET"], ["no expiry", TICKET_FIELDS(actionId), undefined, "INVALID_TICKET"],
-      ["another action id", TICKET_FIELDS("disp1-" + "0".repeat(64)), future, "TICKET_MISMATCH"], ["another enforcement point", TICKET_FIELDS(actionId, { enforcementPointId: "someone-else" }), future, "TICKET_MISMATCH"],
-      ["no capability id", TICKET_FIELDS(actionId, { capabilityId: "" }), future, "INVALID_TICKET"], ["no agent", TICKET_FIELDS(actionId, { agentId: undefined }), future, "INVALID_TICKET"],
-      ["no fingerprint", TICKET_FIELDS(actionId, { fingerprint: "" }), future, "INVALID_TICKET"], ["already expired", TICKET_FIELDS(actionId), new Date(Date.now() - 1000), "TICKET_EXPIRED"],
+    type Case = [string, { ticket?: Record<string, unknown>; ticketExpires?: Date; decisionSequence?: number }, string];
+    const ok = ticketFor(actionId);
+    const bad: Case[] = [
+      ["no ticket", { ticketExpires: future, decisionSequence: 7 }, "INVALID_TICKET"], ["no expiry", { ticket: ok.ticket, decisionSequence: 7 }, "INVALID_TICKET"], ["no decision sequence", { ticket: ok.ticket, ticketExpires: ok.ticketExpires }, "INVALID_TICKET"],
+      ["another action id", ticketFor("disp1-" + "0".repeat(64)), "TICKET_MISMATCH"], ["another enforcement point", ticketFor(actionId, { fields: { enforcementPointId: "someone-else" } }), "TICKET_MISMATCH"],
+      ["no capability id", ticketFor(actionId, { fields: { capabilityId: "" } }), "INVALID_TICKET"], ["no agent", ticketFor(actionId, { fields: { agentId: undefined } }), "INVALID_TICKET"],
+      ["no fingerprint", ticketFor(actionId, { fields: { fingerprint: "" } }), "INVALID_TICKET"], ["already expired (consistent with its own expiry)", ticketFor(actionId, { expiresAt: new Date(Date.now() - 1000) }), "TICKET_EXPIRED"],
+      ["ANOTHER AGENT than the registered action", ticketFor(actionId, { agentId: "agent-EVIL" }), "TICKET_MISMATCH"],
+      ["an expiry stored that is not the ticket's", { ticket: ok.ticket, ticketExpires: new Date(Date.now() + 9_000_000), decisionSequence: 7 }, "TICKET_MISMATCH"],
+      ["a decision sequence stored that is not the ticket's", { ticket: ok.ticket, ticketExpires: ok.ticketExpires, decisionSequence: 999 }, "TICKET_MISMATCH"],
+      ["an unparsable expiry in the ticket", { ticket: { ...ok.ticket, expiresAt: "tomorrow-ish" }, ticketExpires: ok.ticketExpires, decisionSequence: 7 }, "TICKET_MISMATCH"],
+      ["a decision sequence that is not a number", { ticket: { ...ok.ticket, decisionSequence: "seven" }, ticketExpires: ok.ticketExpires, decisionSequence: 7 }, "TICKET_MISMATCH"],
     ];
-    for (const [name, ticket, expires, expected] of bad) expect(await code(h.advance(c, "AUTHORIZED", { ...(ticket === undefined ? {} : { ticket }), ...(expires === undefined ? {} : { ticketExpires: expires }), decisionSequence: 7 })), name).toBe(expected);
-    expect(await code(h.advance(c, "AUTHORIZED", { ticket: TICKET_FIELDS(actionId), ticketExpires: future }))).toBe("INVALID_TICKET"); // no decision sequence
-    expect((await h.advance(c, "AUTHORIZED", { ticket: TICKET_FIELDS(actionId), ticketExpires: future, decisionSequence: 7 })).rows[0].out_state).toBe("AUTHORIZED");
+    for (const [name, extra, expected] of bad) expect(await code(h.advance(c, "AUTHORIZED", extra)), name).toBe(expected);
+    expect((await h.advance(c, "AUTHORIZED", ticketFor(actionId))).rows[0].out_state).toBe("AUTHORIZED");
     expect(ENFORCEMENT_POINT).toBeTruthy();
   });
 
@@ -302,42 +308,83 @@ d("evidence, steps and the journal", () => {
     expect(await code(h.call("operator", "close_delivery", [live.eventId, "ops-1", "a long enough note", ev])), "VERIFIED is not closable").toBe("ILLEGAL_TRANSITION");
   });
 
-  it("GENERATION: never on the mere absence of a redemption event. It needs an ESTABLISHED absence on record AND an operator decision with evidence; the idempotency key does not change; the old ticket is gone", async () => {
-    const { c, eventId, actionId } = await fresh("AUTHORIZED");
-    const before = (await h.owner.query(`SELECT idempotency_key FROM ${h.schema}.deliveries WHERE event_id = $1`, [eventId])).rows[0].idempotency_key as string;
-    await h.step(c, "REDEEM", "INTENT", "PENDING");
-    await h.step(c, "REDEEM", "RESULT", "UNKNOWN", { status: "UNKNOWN_OUTCOME" });
-    await h.advance(c, "REDEEM_UNKNOWN");
-    await h.step(c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", { verdict: "ABSENT_NOT_ESTABLISHED", reason: "journal gap" });
-    await h.advance(c, "NEEDS_RECONCILIATION", { reason: "JOURNAL_DISCONTINUITY" });
-    await h.call("worker", "release_delivery_claim", [c.eventId, c.workerId, c.epoch, c.token]);
-    const ev = { basis: "operator read the journal twice, window elapsed" };
-    expect(await code(h.call("operator", "bump_generation", [eventId, "ops-1", "the ticket expired and nothing redeemed it", ev])), "an absence that is NOT established").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
-    // the worker records an observation that ESTABLISHED the absence (from a claimable state it can still write in): a fresh delivery shows the whole path below
-    const g = await fresh("AUTHORIZED");
-    await h.step(g.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", { verdict: "ABSENT_ESTABLISHED", highestSequence: 41, events: 41, readAt: new Date().toISOString() });
-    await h.step(g.c, "REDEEM", "INTENT", "PENDING"); await h.step(g.c, "REDEEM", "RESULT", "UNKNOWN", { status: "UNKNOWN_OUTCOME" });
-    await h.advance(g.c, "REDEEM_UNKNOWN");
-    await h.advance(g.c, "NEEDS_RECONCILIATION", { reason: "ABSENCE_ESTABLISHED" });
-    expect(await code(h.call("operator", "bump_generation", [g.eventId, "ops-1", "the ticket expired and nothing redeemed it", ev])), "a live claim").toBe("CLAIM_HELD");
-    await h.call("worker", "release_delivery_claim", [g.c.eventId, g.c.workerId, g.c.epoch, g.c.token]);
-    expect(await code(h.call("operator", "bump_generation", [g.eventId, "ops-1", "short", ev]))).toBe("INVALID_INPUT");
-    expect(await code(h.call("operator", "bump_generation", [g.eventId, "ops-1", "the ticket expired and nothing redeemed it", {}]))).toBe("INVALID_INPUT");
-    const bumped = (await h.call("operator", "bump_generation", [g.eventId, "ops-1", "the ticket expired and nothing redeemed it", ev])).rows[0];
+  /** Brings a delivery to NEEDS_RECONCILIATION through an UNKNOWN redemption, with the journal observation the test asks for, and releases the claim so that an operator may act. */
+  const reconcile = async (observation: Record<string, unknown> | (() => Record<string, unknown>) | undefined, opts: { ageMs?: number; observeBeforeRedeem?: boolean } = {}): Promise<{ eventId: string; actionId: string; c: Awaited<ReturnType<DispatcherHarness["claim"]>> }> => {
+    const x = await fresh("AUTHORIZED");
+    const obs = typeof observation === "function" ? observation() : observation; // built NOW: a read that happens later than the redemption intent
+    if (opts.observeBeforeRedeem && obs !== undefined) await h.step(x.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", obs);
+    await h.step(x.c, "REDEEM", "INTENT", "PENDING");
+    await h.step(x.c, "REDEEM", "RESULT", "UNKNOWN", { status: "UNKNOWN_OUTCOME" });
+    await h.advance(x.c, "REDEEM_UNKNOWN");
+    await h.ageTicket(x.eventId, opts.ageMs ?? 2 * 3_600_000); // the journal window W (1 hour) is counted from the expiry of the ticket
+    const late = typeof observation === "function" ? observation() : observation;
+    if (!opts.observeBeforeRedeem && late !== undefined) await h.step(x.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", late);
+    await h.advance(x.c, "NEEDS_RECONCILIATION", { reason: "REDEEM_UNKNOWN_ABSENCE" });
+    await h.call("worker", "release_delivery_claim", [x.c.eventId, x.c.workerId, x.c.epoch, x.c.token]);
+    return x;
+  };
+  const bump = (eventId: string): Promise<string> => code(h.call("operator", "bump_generation", [eventId, "ops-1", "a reason that is long enough", { basis: "operator read the journal twice, window elapsed" }]));
+
+  it("GENERATION: never on the mere absence of a redemption event. It needs an ESTABLISHED absence on record (complete, continuous, read after the window, after the redemption intent) AND an operator decision with evidence; the idempotency key does not change", async () => {
+    const none = await reconcile(undefined);
+    expect(await bump(none.eventId), "no observation at all").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
+    const weak = await reconcile({ verdict: "ABSENT_NOT_ESTABLISHED", reason: "journal gap" });
+    expect(await bump(weak.eventId), "an absence that is NOT established").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
+    for (const [name, obs, ageMs] of [
+      ["incomplete read", () => absentEstablished(new Date(), { complete: false }), undefined], ["discontinuous journal", () => absentEstablished(new Date(), { continuous: false }), undefined],
+      ["no readAt", () => { const o = absentEstablished(); delete o["readAt"]; return o; }, undefined], ["unparsable readAt", () => absentEstablished(new Date(), { readAt: "yesterday-ish" }), undefined],
+      ["readAt in the FUTURE of the step", () => absentEstablished(new Date(Date.now() + 3_600_000)), undefined],
+      ["read BEFORE the window elapsed (ticket expired 30 minutes ago, W is 1 hour)", () => absentEstablished(), 30 * 60_000],
+    ] as [string, Record<string, unknown> | (() => Record<string, unknown>), number | undefined][]) {
+      const x = await reconcile(obs, ageMs === undefined ? {} : { ageMs });
+      expect(await bump(x.eventId), name).toBe("NON_REDEMPTION_NOT_ESTABLISHED");
+    }
+    const g = await reconcile(() => absentEstablished());
+    const before = (await h.owner.query(`SELECT idempotency_key FROM ${h.schema}.deliveries WHERE event_id = $1`, [g.eventId])).rows[0].idempotency_key as string;
+    expect(await code(h.call("operator", "bump_generation", [g.eventId, "ops-1", "short", { basis: "x" }]))).toBe("INVALID_INPUT");
+    expect(await code(h.call("operator", "bump_generation", [g.eventId, "ops-1", "a reason that is long enough", {}]))).toBe("INVALID_INPUT");
+    const bumped = (await h.call("operator", "bump_generation", [g.eventId, "ops-1", "a reason that is long enough", { basis: "operator read the journal twice, window elapsed" }])).rows[0];
     expect(bumped.out_generation).toBe(2);
-    const after = (await h.owner.query(`SELECT generation, state, action_id, idempotency_key, ticket, claim_epoch::int ce FROM ${h.schema}.deliveries WHERE event_id = $1`, [g.eventId])).rows[0];
-    expect(after).toMatchObject({ generation: 2, state: "VERIFIED", ticket: null });
+    const after = (await h.owner.query(`SELECT generation, state, action_id, idempotency_key, claim_epoch::int ce FROM ${h.schema}.deliveries WHERE event_id = $1`, [g.eventId])).rows[0];
+    expect(after).toMatchObject({ generation: 2, state: "VERIFIED" });
     expect(after.action_id).toBe(bumped.out_action_id);
     expect(after.action_id).not.toBe(g.actionId);
+    expect(after.idempotency_key, "the idempotency key is IDENTICAL across generations").toBe(before);
     expect(after.idempotency_key).toBe(deriveIdempotencyKey(g.eventId));
-    expect(deriveIdempotencyKey(g.eventId)).toBe(deriveIdempotencyKey(g.eventId));
     expect((await h.owner.query(`SELECT decided_by, previous_action_id, new_action_id FROM ${h.schema}.generations WHERE event_id = $1`, [g.eventId])).rows[0]).toMatchObject({ decided_by: "ops-1", previous_action_id: g.actionId, new_action_id: bumped.out_action_id });
-    // the new generation starts a fresh evidence trail: the old observation cannot justify another bump
+    // the new generation is a fresh trail: attempts restart at 1, and the old observation cannot justify a second bump
     const again = await h.claim(g.eventId, "w-gen2");
     await h.step(again, "GATE", "OBSERVATION", "OBSERVED", { verdict: "OK" });
     await h.advance(again, "VERIFIED").catch(() => undefined);
-    expect(actionId).toBeTruthy(); expect(before).toBe((await h.owner.query(`SELECT idempotency_key FROM ${h.schema}.deliveries WHERE event_id = $1`, [eventId])).rows[0].idempotency_key);
-    expect(await code(h.call("operator", "bump_generation", [g.eventId, "ops-1", "the ticket expired and nothing redeemed it", ev]))).toBe("ILLEGAL_TRANSITION");
+    expect(await bump(g.eventId)).toBe("ILLEGAL_TRANSITION");
+  });
+
+  it("NO NEW GENERATION AFTER A REDEMPTION OR AN EFFECT, and no absence written BEFORE the redemption intent counts (the reviewer's first PoC): the function refuses, and so does the guard trigger for raw SQL as the owner", async () => {
+    // an established absence written BEFORE the redeem, then a successful redemption, an effect started, an uncertain effect
+    const r = await fresh("AUTHORIZED");
+    await h.step(r.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", absentEstablished());
+    await h.step(r.c, "REDEEM", "INTENT", "PENDING"); await h.step(r.c, "REDEEM", "RESULT", "DEFINITE_OK", { status: "REDEEMED" });
+    await h.advance(r.c, "REDEEMED");
+    await h.step(r.c, "EFFECT", "INTENT", "PENDING"); await h.advance(r.c, "EFFECT_STARTED");
+    await h.step(r.c, "EFFECT", "RESULT", "UNKNOWN", { reason: "no answer" }); await h.advance(r.c, "EFFECT_UNCERTAIN");
+    await h.ageTicket(r.eventId, 2 * 3_600_000);
+    await h.advance(r.c, "NEEDS_RECONCILIATION", { reason: "EFFECT_UNCERTAIN_OPEN" });
+    await h.call("worker", "release_delivery_claim", [r.c.eventId, r.c.workerId, r.c.epoch, r.c.token]);
+    expect(await bump(r.eventId), "redemption and effect on record").toBe("REDEMPTION_OR_EFFECT_ON_RECORD");
+    // an absence ESTABLISHED after the fact does not erase them
+    const redeemed = await fresh("REDEEMED");
+    await h.ageTicket(redeemed.eventId, 2 * 3_600_000);
+    await h.advance(redeemed.c, "NEEDS_RECONCILIATION", { reason: "SOME_DIVERGENCE" });
+    await h.call("worker", "release_delivery_claim", [redeemed.c.eventId, redeemed.c.workerId, redeemed.c.epoch, redeemed.c.token]);
+    expect(await bump(redeemed.eventId), "a successful redemption on record").toBe("REDEMPTION_OR_EFFECT_ON_RECORD");
+    // the observation written BEFORE the redemption intent does not establish anything about it
+    const early = await reconcile(() => absentEstablished(), { observeBeforeRedeem: true });
+    expect(await bump(early.eventId), "observation before the redemption intent").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
+    // second layer: raw SQL as the owner cannot start the generation either
+    const row = (await h.owner.query(`SELECT run_id, action_digest, action_id FROM ${h.schema}.deliveries WHERE event_id = $1`, [r.eventId])).rows[0];
+    const newId = deriveActionId({ runId: row.run_id, actionDigest: row.action_digest, generation: 2 });
+    await h.owner.query(`INSERT INTO ${h.schema}.generations (event_id, generation, previous_action_id, new_action_id, decided_by, reason, evidence) VALUES ($1, 2, $2, $3, 'ops-1', 'forced decision for the test', '{"basis":"x"}')`, [r.eventId, row.action_id, newId]);
+    expect(await h.owner.query(`UPDATE ${h.schema}.deliveries SET generation = 2, action_id = '${newId}', state = 'VERIFIED', ticket = NULL, ticket_expires_at = NULL, decision_sequence = NULL, block_reason = NULL, version = version + 1 WHERE event_id = $1`, [r.eventId]).then(() => "ok", (e: Error) => e.message)).toMatch(/a new generation is refused: REDEMPTION_OR_EFFECT_ON_RECORD/);
   });
 
   it("a generation can be created by nobody else: neither a worker function nor raw SQL as the owner (guard: operator decision on record, right states, no ticket, no live claim)", async () => {

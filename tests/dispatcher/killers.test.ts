@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CanonicalJsonError, canonicalize, jcsSerialize, parseText, requireCanonicalText } from "../../src/dispatcher/canonicalJson.js";
 import { STEP_KINDS, TRANSITIONS } from "../../src/dispatcher/ddl.js";
 import { deriveActionId } from "../../src/dispatcher/ids.js";
-import { TICKET_FIELDS, actionFor, code, dispatcherHarness, databaseAvailable, newToken, sleep, type DispatcherHarness } from "./harness.js";
+import { TICKET_FIELDS, absentEstablished, actionFor, code, dispatcherHarness, databaseAvailable, newToken, sleep, type DispatcherHarness } from "./harness.js";
 
 describe("canonical JSON: layers that each have to hold on their own", () => {
   it("the serializer alone refuses what is not JSON (the profile is not the only guard): non-finite numbers, undefined, functions, symbols, BigInt; and writes -0 as 0", () => {
@@ -47,8 +47,9 @@ const EXPECTED_TRANSITIONS: Record<string, string[]> = {
 const EXPECTED_STEPS: Record<string, { phases: string[]; states: string[] }> = {
   GATE: { phases: ["OBSERVATION"], states: ["NEW", "VERIFIED", "ATTEMPTED", "AWAITING_AUTHORITY", "AUTHORIZED", "REDEEM_UNKNOWN", "REDEEMED", "EFFECT_UNCERTAIN"] },
   OUTBOX_ATTEMPT: { phases: ["INTENT", "RESULT"], states: ["VERIFIED"] }, AUTHORIZE: { phases: ["INTENT", "RESULT"], states: ["ATTEMPTED", "AWAITING_AUTHORITY"] }, REDEEM: { phases: ["INTENT", "RESULT"], states: ["AUTHORIZED"] },
-  JOURNAL_OBSERVATION: { phases: ["OBSERVATION"], states: ["AUTHORIZED", "REDEEM_UNKNOWN"] }, EFFECT: { phases: ["INTENT", "RESULT"], states: ["REDEEMED", "EFFECT_STARTED", "EFFECT_UNCERTAIN"] },
-  REPORT: { phases: ["INTENT", "RESULT"], states: ["EFFECT_CONFIRMED"] }, OUTBOX_MARK: { phases: ["INTENT", "RESULT"], states: ["REDEEM_UNKNOWN", "EFFECT_UNCERTAIN", "REPORTED"] },
+  JOURNAL_OBSERVATION: { phases: ["OBSERVATION"], states: ["AUTHORIZED", "REDEEM_UNKNOWN"] }, EFFECT: { phases: ["INTENT", "RESULT"], states: ["REDEEMED", "EFFECT_STARTED"] },
+  EFFECT_LOOKUP: { phases: ["INTENT", "RESULT"], states: ["EFFECT_STARTED", "EFFECT_UNCERTAIN"] }, REPORT: { phases: ["INTENT", "RESULT"], states: ["EFFECT_CONFIRMED"] },
+  UNCERTAINTY_REPORT: { phases: ["INTENT", "RESULT"], states: ["REDEEM_UNKNOWN", "EFFECT_UNCERTAIN"] }, DISPATCH_MARK: { phases: ["INTENT", "RESULT"], states: ["REPORTED"] },
 };
 describe("the tables equal the hand-written oracles", () => {
   it("TRANSITIONS and STEP_KINDS are exactly the ones the design lists (a mutation of the table is not hidden by comparing it with itself)", () => {
@@ -141,14 +142,14 @@ d("SQL behaviours that were unpinned", () => {
     const e = await fresh("EFFECT_STARTED");
     expect(await code(h.advance(e.c, "EFFECT_UNCERTAIN")), "the intent was consumed by EFFECT_STARTED").toBe("NO_EVIDENCE");
     const r = await fresh("REPORTED");
-    await h.step(r.c, "OUTBOX_MARK", "INTENT", "PENDING", { action: "UNCERTAIN" });
-    await h.step(r.c, "OUTBOX_MARK", "RESULT", "DEFINITE_OK", { action: "UNCERTAIN" });
-    expect(await code(h.advance(r.c, "DONE")), "an UNCERTAIN mark is not a dispatch").toBe("NO_EVIDENCE");
+    await h.step(r.c, "DISPATCH_MARK", "INTENT", "PENDING");
+    await h.step(r.c, "DISPATCH_MARK", "RESULT", "UNKNOWN", { reason: "the coordinator did not answer" });
+    expect(await code(h.advance(r.c, "DONE")), "an UNKNOWN mark is not a dispatch").toBe("NO_EVIDENCE");
   });
 
   it("a step is allowed only where the ORACLE table says (checked through record_step in the states a delivery really reaches)", async () => {
     const v = await fresh("VERIFIED");
-    for (const [kind, phase] of [["EFFECT", "INTENT"], ["REDEEM", "INTENT"], ["AUTHORIZE", "INTENT"], ["REPORT", "INTENT"], ["OUTBOX_MARK", "INTENT"], ["JOURNAL_OBSERVATION", "OBSERVATION"]] as const) {
+    for (const [kind, phase] of [["EFFECT", "INTENT"], ["REDEEM", "INTENT"], ["AUTHORIZE", "INTENT"], ["REPORT", "INTENT"], ["DISPATCH_MARK", "INTENT"], ["UNCERTAINTY_REPORT", "INTENT"], ["EFFECT_LOOKUP", "INTENT"], ["JOURNAL_OBSERVATION", "OBSERVATION"]] as const) {
       expect(await code(h.step(v.c, kind, phase, phase === "INTENT" ? "PENDING" : "OBSERVED")), `${kind} in VERIFIED`).toBe("STEP_NOT_ALLOWED");
     }
     const a = await fresh("AUTHORIZED");
@@ -156,17 +157,19 @@ d("SQL behaviours that were unpinned", () => {
     expect(await code(h.step(a.c, "EFFECT", "INTENT", "PENDING")), "an effect in AUTHORIZED").toBe("STEP_NOT_ALLOWED");
   });
 
-  it("a worker cannot start a new generation by leaving NEEDS_RECONCILIATION itself: OPERATOR_ONLY, even with an unused gate step", async () => {
+  it("a worker cannot move a delivery that waits for an operator, nor start a new generation: OPERATOR_OWNED, even with an unused gate step", async () => {
     const x = await fresh("VERIFIED");
     await h.step(x.c, "GATE", "OBSERVATION", "OBSERVED", { verdict: "OK" });
     await h.advance(x.c, "NEEDS_RECONCILIATION", { reason: "SOME_DIVERGENCE" });
-    expect(await code(h.advance(x.c, "VERIFIED"))).toBe("OPERATOR_ONLY");
+    expect(await code(h.advance(x.c, "VERIFIED"))).toBe("OPERATOR_OWNED");
+    expect(await code(h.advance(x.c, "BLOCKED", { reason: "SOME_REASON" }))).toBe("OPERATOR_OWNED");
   });
 
   it("a BLOCKED delivery may start a new generation only for TICKET_EXHAUSTED, and only with an ESTABLISHED absence on record", async () => {
     const ev = { basis: "operator read the journal twice after the window" };
     const other = await fresh("AUTHORIZED");
-    await h.step(other.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", { verdict: "ABSENT_ESTABLISHED" });
+    await h.ageTicket(other.eventId, 2 * 3_600_000);
+    await h.step(other.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", absentEstablished());
     await h.advance(other.c, "BLOCKED", { reason: "SOME_OTHER_REASON" });
     await h.call("worker", "release_delivery_claim", [other.c.eventId, other.c.workerId, other.c.epoch, other.c.token]);
     expect(await code(h.call("operator", "bump_generation", [other.eventId, "ops-1", "a long enough reason", ev]))).toBe("ILLEGAL_TRANSITION");
@@ -175,7 +178,8 @@ d("SQL behaviours that were unpinned", () => {
     await h.call("worker", "release_delivery_claim", [ex.c.eventId, ex.c.workerId, ex.c.epoch, ex.c.token]);
     expect(await code(h.call("operator", "bump_generation", [ex.eventId, "ops-1", "a long enough reason", ev])), "no established absence on record").toBe("NON_REDEMPTION_NOT_ESTABLISHED");
     const ok = await fresh("AUTHORIZED");
-    await h.step(ok.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", { verdict: "ABSENT_ESTABLISHED" });
+    await h.ageTicket(ok.eventId, 2 * 3_600_000);
+    await h.step(ok.c, "JOURNAL_OBSERVATION", "OBSERVATION", "OBSERVED", absentEstablished());
     await h.advance(ok.c, "BLOCKED", { reason: "TICKET_EXHAUSTED" });
     await h.call("worker", "release_delivery_claim", [ok.c.eventId, ok.c.workerId, ok.c.epoch, ok.c.token]);
     expect((await h.call("operator", "bump_generation", [ok.eventId, "ops-1", "a long enough reason", ev])).rows[0]!.out_generation).toBe(2);

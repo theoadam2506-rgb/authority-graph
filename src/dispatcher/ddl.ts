@@ -18,6 +18,7 @@ export const LIMITS = {
   maxActionBytes: 64 * 1024,
   maxStepDetailBytes: 16 * 1024,
   maxStepsPerDelivery: 2000,
+  maxAttempts: 20,
   maxEvidenceBytes: 16 * 1024,
   minLeaseMs: 10,
   maxLeaseMs: 15 * 60 * 1000,
@@ -90,10 +91,16 @@ export const STEP_KINDS = {
   AUTHORIZE: { phases: ["INTENT", "RESULT"], states: ["ATTEMPTED", "AWAITING_AUTHORITY"] },
   REDEEM: { phases: ["INTENT", "RESULT"], states: ["AUTHORIZED"] },
   JOURNAL_OBSERVATION: { phases: ["OBSERVATION"], states: ["AUTHORIZED", "REDEEM_UNKNOWN"] }, // a worker cannot write in a state that waits for an operator: the observation is written BEFORE moving there
-  EFFECT: { phases: ["INTENT", "RESULT"], states: ["REDEEMED", "EFFECT_STARTED", "EFFECT_UNCERTAIN"] },
+  // the effect and the redemption are attempted AT MOST ONCE per generation (never replayed blindly); what is learned afterwards comes from lookups and observations
+  EFFECT: { phases: ["INTENT", "RESULT"], states: ["REDEEMED", "EFFECT_STARTED"] },
+  EFFECT_LOOKUP: { phases: ["INTENT", "RESULT"], states: ["EFFECT_STARTED", "EFFECT_UNCERTAIN"] }, // a search for the effect at the target by idempotency key: it may be repeated, and it never repeats the effect
   REPORT: { phases: ["INTENT", "RESULT"], states: ["EFFECT_CONFIRMED"] },
-  OUTBOX_MARK: { phases: ["INTENT", "RESULT"], states: ["REDEEM_UNKNOWN", "EFFECT_UNCERTAIN", "REPORTED"] },
+  UNCERTAINTY_REPORT: { phases: ["INTENT", "RESULT"], states: ["REDEEM_UNKNOWN", "EFFECT_UNCERTAIN"] }, // the coordinator's "mark uncertain"
+  DISPATCH_MARK: { phases: ["INTENT", "RESULT"], states: ["REPORTED"] }, // the coordinator's "mark dispatched"
 } as const;
+/** How many attempts (INTENT/RESULT brackets) one kind may have per generation. A redemption and an effect are never attempted twice. */
+export const MAX_ATTEMPTS: Readonly<Record<string, number>> = { EFFECT: 1, REDEEM: 1 };
+export const DEFAULT_MAX_ATTEMPTS = 20;
 
 export const ROLE_FUNCTIONS = {
   ingest: ["register_action(text, text, text)"],
@@ -235,6 +242,7 @@ CREATE TABLE ${S}.steps (
   seq integer NOT NULL CHECK (seq >= 1),
   generation integer NOT NULL CHECK (generation >= 1),
   kind text NOT NULL CHECK (kind IN (${list(Object.keys(STEP_KINDS))})),
+  attempt integer NOT NULL DEFAULT 0 CHECK (attempt >= 0),
   phase text NOT NULL CHECK (phase IN ('INTENT', 'RESULT', 'OBSERVATION')),
   outcome text NOT NULL CHECK (outcome IN ('PENDING', 'DEFINITE_OK', 'DEFINITE_REFUSED', 'UNKNOWN', 'OBSERVED')),
   detail jsonb NOT NULL CHECK (jsonb_typeof(detail) = 'object' AND octet_length(detail::text) <= ${L.maxStepDetailBytes}),
@@ -244,10 +252,11 @@ CREATE TABLE ${S}.steps (
   PRIMARY KEY (event_id, seq),
   CHECK ((phase = 'INTENT') = (outcome = 'PENDING')),
   CHECK ((phase = 'OBSERVATION') = (outcome = 'OBSERVED')),
+  CHECK ((phase = 'OBSERVATION') = (attempt = 0)),
   CHECK (phase <> 'RESULT' OR outcome IN ('DEFINITE_OK', 'DEFINITE_REFUSED', 'UNKNOWN'))
 );
--- one INTENT and at most one RESULT per external interaction of a generation (an observation may repeat)
-CREATE UNIQUE INDEX steps_one_per_interaction ON ${S}.steps (event_id, generation, kind, phase) WHERE phase IN ('INTENT', 'RESULT');
+-- one INTENT and at most one RESULT per ATTEMPT of a kind in a generation (an observation may repeat); attempts are numbered 1, 2, ... per (delivery, generation, kind), append-only
+CREATE UNIQUE INDEX steps_one_per_interaction ON ${S}.steps (event_id, generation, kind, attempt, phase) WHERE phase IN ('INTENT', 'RESULT');
 
 CREATE TABLE ${S}.generations (
   event_id text NOT NULL REFERENCES ${S}.deliveries (event_id),
@@ -271,6 +280,43 @@ CREATE TABLE ${S}.reconciliation_log (
   evidence jsonb NOT NULL CHECK (jsonb_typeof(evidence) = 'object' AND octet_length(evidence::text) <= ${L.maxEvidenceBytes}),
   at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+CREATE FUNCTION ${S}.max_attempts(p_kind text) RETURNS integer LANGUAGE sql IMMUTABLE SET search_path = '' AS $f$
+  SELECT CASE p_kind WHEN 'EFFECT' THEN 1 WHEN 'REDEEM' THEN 1 ELSE ${L.maxAttempts} END
+$f$;
+
+-- What forbids a new generation for a delivery, or NULL when nothing does. ONE definition, used by bump_generation AND by the guard trigger (so raw SQL as the owner cannot bypass it).
+-- A new generation means a NEW ticket and a new action id: it is refused while the journal of the current generation shows a redemption, an effect, or an absence that is not ESTABLISHED:
+--  * REDEMPTION_OR_EFFECT_ON_RECORD: a successful redemption, an observation that presents the redemption, or ANY step of an effect or of a search for it;
+--  * NON_REDEMPTION_NOT_ESTABLISHED: no observation ABSENT_ESTABLISHED that (a) comes AFTER the intent of the redemption (if one was attempted), (b) says it is complete and continuous, (c) carries the time it was read
+--    (readAt), not in the future of the step and not before the redemption intent, and (d) was read at least W (config.journal_window_ms) after the expiry of the ticket this generation held.
+CREATE FUNCTION ${S}.generation_blockers(p_event text) RETURNS text LANGUAGE plpgsql STABLE SET search_path = '' AS $f$
+DECLARE
+  d ${S}.deliveries%ROWTYPE;
+  v_redeem_intent pg_catalog.record;
+  v_ok pg_catalog.bool;
+  w pg_catalog.int4;
+BEGIN
+  SELECT * INTO d FROM ${S}.deliveries x WHERE x.event_id = p_event;
+  IF EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND (
+       (s.kind = 'REDEEM' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK') OR (s.kind = 'JOURNAL_OBSERVATION' AND s.detail->>'verdict' = 'REDEEMED_PRESENT') OR s.kind IN ('EFFECT', 'EFFECT_LOOKUP'))) THEN
+    RETURN 'REDEMPTION_OR_EFFECT_ON_RECORD';
+  END IF;
+  SELECT s.seq, s.at INTO v_redeem_intent FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = 'REDEEM' AND s.phase = 'INTENT' ORDER BY s.seq DESC LIMIT 1;
+  SELECT c.journal_window_ms INTO w FROM ${S}.config c;
+  SELECT EXISTS (
+    SELECT 1 FROM ${S}.steps o WHERE o.event_id = p_event AND o.generation = d.generation AND o.kind = 'JOURNAL_OBSERVATION' AND o.detail->>'verdict' = 'ABSENT_ESTABLISHED'
+      AND o.seq > coalesce(v_redeem_intent.seq, 0)
+      AND o.detail->>'complete' = 'true' AND o.detail->>'continuous' = 'true'
+      AND pg_catalog.pg_input_is_valid(o.detail->>'readAt', 'pg_catalog.timestamptz')
+      AND (o.detail->>'readAt')::pg_catalog.timestamptz <= o.at
+      AND ((v_redeem_intent.at IS NULL) OR (o.detail->>'readAt')::pg_catalog.timestamptz >= v_redeem_intent.at)
+      AND ((d.ticket_expires_at IS NULL) OR (o.detail->>'readAt')::pg_catalog.timestamptz >= d.ticket_expires_at + pg_catalog.make_interval(secs => w / 1000.0))
+  ) INTO v_ok;
+  IF NOT v_ok THEN RETURN 'NON_REDEMPTION_NOT_ESTABLISHED'; END IF;
+  RETURN NULL;
+END
+$f$;
 
 -- ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- structural guards (second layer)
@@ -311,6 +357,7 @@ BEGIN
     IF OLD.claim_released AND NOT NEW.claim_released THEN RAISE EXCEPTION 'dispatcher: a released claim stays released' USING ERRCODE = 'P0001'; END IF;
     IF NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at AND (OLD.claim_released OR OLD.lease_expires_at <= clock_timestamp()) THEN RAISE EXCEPTION 'dispatcher: a released or expired claim cannot be renewed' USING ERRCODE = 'P0001'; END IF;
     IF NEW.lease_expires_at < OLD.lease_expires_at AND NOT NEW.claim_released THEN RAISE EXCEPTION 'dispatcher: a renewal never shortens a lease' USING ERRCODE = 'P0001'; END IF;
+    IF NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at AND OLD.state IN ('BLOCKED', 'NEEDS_RECONCILIATION') THEN RAISE EXCEPTION 'dispatcher: a delivery that waits for an operator is not kept by a lease renewal' USING ERRCODE = 'P0001'; END IF;
   ELSIF NEW.claim_epoch = OLD.claim_epoch + 1 THEN
     IF live THEN RAISE EXCEPTION 'dispatcher: a live claim cannot be taken over' USING ERRCODE = 'P0001'; END IF;
     IF NEW.claim_released THEN RAISE EXCEPTION 'dispatcher: a new epoch starts unreleased' USING ERRCODE = 'P0001'; END IF;
@@ -326,9 +373,13 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM ${S}.generations g WHERE g.event_id = NEW.event_id AND g.generation = NEW.generation AND g.previous_action_id = OLD.action_id AND g.new_action_id = NEW.action_id) THEN
       RAISE EXCEPTION 'dispatcher: no recorded operator decision for this generation' USING ERRCODE = 'P0001';
     END IF;
+    IF ${S}.generation_blockers(OLD.event_id) IS NOT NULL THEN RAISE EXCEPTION 'dispatcher: a new generation is refused: %', ${S}.generation_blockers(OLD.event_id) USING ERRCODE = 'P0001'; END IF;
   END IF; -- (the action id of a generation is fixed by the table's CHECK: it cannot change without the generation)
   IF NEW.state <> OLD.state THEN
     IF NOT ${S}.transition_allowed(OLD.state, NEW.state) THEN RAISE EXCEPTION 'dispatcher: illegal transition % -> %', OLD.state, NEW.state USING ERRCODE = 'P0001'; END IF;
+    IF NEW.state = 'REDEEMED_BLOCKED' AND EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = OLD.event_id AND s.generation = OLD.generation AND s.kind IN ('EFFECT', 'EFFECT_LOOKUP')) THEN
+      RAISE EXCEPTION 'dispatcher: REDEEMED_BLOCKED means that no effect was started: an effect step is on record' USING ERRCODE = 'P0001';
+    END IF;
     IF NEW.state = 'VERIFIED' AND OLD.state IN ('BLOCKED', 'NEEDS_RECONCILIATION') AND NEW.generation = OLD.generation THEN
       RAISE EXCEPTION 'dispatcher: leaving BLOCKED or NEEDS_RECONCILIATION for VERIFIED needs a new generation (an operator decision)' USING ERRCODE = 'P0001';
     END IF;
@@ -352,6 +403,7 @@ DECLARE
   d ${S}.deliveries%ROWTYPE;
   prev pg_catalog.record;
   has_intent pg_catalog.bool;
+  last_attempt pg_catalog.int4;
 BEGIN
   SELECT * INTO d FROM ${S}.deliveries x WHERE x.event_id = NEW.event_id;
   IF NEW.generation <> d.generation THEN RAISE EXCEPTION 'dispatcher: a step belongs to the current generation' USING ERRCODE = 'P0001'; END IF;
@@ -363,10 +415,17 @@ BEGIN
   END IF;
   IF NEW.seq > ${L.maxStepsPerDelivery} THEN RAISE EXCEPTION 'dispatcher: too many steps for one delivery' USING ERRCODE = 'P0001'; END IF;
   IF NEW.phase = 'RESULT' THEN
-    SELECT EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = NEW.event_id AND s.generation = NEW.generation AND s.kind = NEW.kind AND s.phase = 'INTENT') INTO has_intent;
+    SELECT EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = NEW.event_id AND s.generation = NEW.generation AND s.kind = NEW.kind AND s.attempt = NEW.attempt AND s.phase = 'INTENT') INTO has_intent;
     IF NOT has_intent THEN RAISE EXCEPTION 'dispatcher: a RESULT needs the INTENT it answers' USING ERRCODE = 'P0001'; END IF;
+  ELSIF NEW.phase = 'INTENT' THEN
+    SELECT coalesce(max(s.attempt), 0) INTO last_attempt FROM ${S}.steps s WHERE s.event_id = NEW.event_id AND s.generation = NEW.generation AND s.kind = NEW.kind AND s.phase = 'INTENT';
+    IF NEW.attempt <> last_attempt + 1 THEN RAISE EXCEPTION 'dispatcher: attempts of a kind are numbered 1, 2, 3, ... without gap or repetition' USING ERRCODE = 'P0001'; END IF;
+    IF NEW.attempt > ${S}.max_attempts(NEW.kind) THEN RAISE EXCEPTION 'dispatcher: no further attempt of % is allowed in this generation', NEW.kind USING ERRCODE = 'P0001'; END IF;
+    IF last_attempt > 0 AND NOT EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = NEW.event_id AND s.generation = NEW.generation AND s.kind = NEW.kind AND s.attempt = last_attempt AND s.phase = 'RESULT') THEN
+      RAISE EXCEPTION 'dispatcher: the previous attempt of % has no RESULT yet' , NEW.kind USING ERRCODE = 'P0001';
+    END IF;
   END IF;
-  NEW.hash := pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(NEW.prev_hash || '|' || NEW.event_id || '|' || NEW.seq::pg_catalog.text || '|' || NEW.generation::pg_catalog.text || '|' || NEW.kind || '|' || NEW.phase || '|' || NEW.outcome || '|' || NEW.detail::pg_catalog.text, 'UTF8')), 'hex');
+  NEW.hash := pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(NEW.prev_hash || '|' || NEW.event_id || '|' || NEW.seq::pg_catalog.text || '|' || NEW.generation::pg_catalog.text || '|' || NEW.kind || '|' || NEW.attempt::pg_catalog.text || '|' || NEW.phase || '|' || NEW.outcome || '|' || NEW.detail::pg_catalog.text, 'UTF8')), 'hex');
   NEW.at := clock_timestamp();
   RETURN NEW;
 END
@@ -492,6 +551,7 @@ BEGIN
   PERFORM ${S}.require_read_committed();
   IF p_lease_ms IS NULL OR p_lease_ms < ${L.minLeaseMs} OR p_lease_ms > ${L.maxLeaseMs} THEN PERFORM ${S}.fail('INVALID_INPUT', 'lease duration out of bounds'); END IF;
   d := ${S}.locked_claim(p_event, p_worker, p_epoch, p_token);
+  IF d.state IN ('BLOCKED', 'NEEDS_RECONCILIATION', 'DONE', 'CLOSED_BY_OPERATOR') THEN PERFORM ${S}.fail('NOT_RENEWABLE', 'a delivery that waits for an operator, or is final, is not kept by a lease renewal'); END IF;
   UPDATE ${S}.deliveries SET lease_expires_at = greatest(lease_expires_at, pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => p_lease_ms / 1000.0)), version = version + 1
   WHERE event_id = p_event RETURNING * INTO d;
   RETURN QUERY SELECT d.lease_expires_at;
@@ -523,6 +583,7 @@ DECLARE
   v_seq pg_catalog.int4;
   v_prev pg_catalog.text;
   v_found pg_catalog.record;
+  v_attempt pg_catalog.int4;
 BEGIN
   PERFORM ${S}.require_read_committed();
   IF p_kind IS NULL OR p_phase IS NULL OR p_outcome IS NULL OR p_detail IS NULL THEN PERFORM ${S}.fail('INVALID_INPUT', 'a step needs a kind, a phase, an outcome and a detail'); END IF;
@@ -534,16 +595,32 @@ BEGIN
   END IF;
   SELECT s.seq, s.hash INTO v_seq, v_prev FROM ${S}.steps s WHERE s.event_id = p_event ORDER BY s.seq DESC LIMIT 1;
   IF NOT FOUND THEN v_seq := 0; v_prev := pg_catalog.repeat('0', 64); END IF;
-  -- idempotent retry of an INTENT or RESULT already written for this interaction: the same step, never a second one
+  v_attempt := 0;
   IF p_phase IN ('INTENT', 'RESULT') THEN
-    SELECT s.seq, s.outcome, s.detail INTO v_found FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = p_kind AND s.phase = p_phase;
-    IF FOUND THEN
-      IF v_found.outcome <> p_outcome OR v_found.detail <> p_detail THEN PERFORM ${S}.fail('STEP_CONFLICT', 'this interaction already has a different ' || p_phase || ' on record'); END IF;
-      RETURN v_found.seq;
+    -- the latest attempt of this kind in this generation (attempts are numbered 1, 2, ... and append-only)
+    SELECT coalesce(max(s.attempt), 0) INTO v_attempt FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = p_kind AND s.phase = 'INTENT';
+    IF p_phase = 'INTENT' THEN
+      IF v_attempt > 0 THEN
+        SELECT s.seq, s.outcome, s.detail INTO v_found FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = p_kind AND s.attempt = v_attempt AND s.phase = 'INTENT';
+        IF NOT EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = p_kind AND s.attempt = v_attempt AND s.phase = 'RESULT') THEN
+          -- the attempt is still OPEN: this is a retry of the write of its INTENT (idempotent: the same step), never a new attempt
+          IF v_found.detail <> p_detail THEN PERFORM ${S}.fail('STEP_CONFLICT', 'this attempt already has a different INTENT on record'); END IF;
+          RETURN v_found.seq;
+        END IF;
+      END IF;
+      v_attempt := v_attempt + 1;
+      IF v_attempt > ${S}.max_attempts(p_kind) THEN PERFORM ${S}.fail('NO_FURTHER_ATTEMPT', 'no further attempt of ' || p_kind || ' is allowed in this generation (a redemption and an effect are never repeated)'); END IF;
+    ELSE
+      IF v_attempt = 0 THEN PERFORM ${S}.fail('NO_INTENT', 'a RESULT needs the INTENT it answers'); END IF;
+      SELECT s.seq, s.outcome, s.detail INTO v_found FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = p_kind AND s.attempt = v_attempt AND s.phase = 'RESULT';
+      IF FOUND THEN
+        -- the latest attempt already has its RESULT: a retry of the same write is the same step, a different one is a conflict
+        IF v_found.outcome <> p_outcome OR v_found.detail <> p_detail THEN PERFORM ${S}.fail('STEP_CONFLICT', 'this attempt already has a different RESULT on record'); END IF;
+        RETURN v_found.seq;
+      END IF;
     END IF;
-    SELECT coalesce(max(s.seq), 0) INTO v_seq FROM ${S}.steps s WHERE s.event_id = p_event;
   END IF;
-  INSERT INTO ${S}.steps (event_id, seq, generation, kind, phase, outcome, detail, prev_hash, hash) VALUES (p_event, v_seq + 1, d.generation, p_kind, p_phase, p_outcome, p_detail, v_prev, pg_catalog.repeat('0', 64));
+  INSERT INTO ${S}.steps (event_id, seq, generation, kind, attempt, phase, outcome, detail, prev_hash, hash) VALUES (p_event, v_seq + 1, d.generation, p_kind, v_attempt, p_phase, p_outcome, p_detail, v_prev, pg_catalog.repeat('0', 64));
   UPDATE ${S}.deliveries SET version = version + 1 WHERE event_id = p_event;
   RETURN v_seq + 1;
 END
@@ -562,9 +639,12 @@ BEGIN
   IF p_to IS NULL OR NOT (p_to = ANY (ARRAY[${list(STATES)}])) THEN PERFORM ${S}.fail('INVALID_INPUT', 'unknown target state'); END IF;
   d := ${S}.locked_claim(p_event, p_worker, p_epoch, p_token);
   v_from := d.state;
+  IF d.state IN ('BLOCKED', 'NEEDS_RECONCILIATION') THEN PERFORM ${S}.fail('OPERATOR_OWNED', 'a delivery that waits for an operator is moved by an operator only'); END IF;
+  IF p_to = 'REDEEMED_BLOCKED' AND EXISTS (SELECT 1 FROM ${S}.steps st WHERE st.event_id = p_event AND st.generation = d.generation AND st.kind IN ('EFFECT', 'EFFECT_LOOKUP')) THEN
+    PERFORM ${S}.fail('EFFECT_ALREADY_STARTED', 'REDEEMED_BLOCKED means that no effect was started: an effect step is on record');
+  END IF;
   IF p_to = 'CLOSED_BY_OPERATOR' THEN PERFORM ${S}.fail('OPERATOR_ONLY', 'only an operator closes a delivery'); END IF;
   IF NOT ${S}.transition_allowed(d.state, p_to) THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'illegal transition ' || d.state || ' -> ' || p_to); END IF;
-  IF p_to = 'VERIFIED' AND d.state <> 'NEW' THEN PERFORM ${S}.fail('OPERATOR_ONLY', 'a new generation is created by an operator only'); END IF;
   IF p_to IN ('BLOCKED', 'NEEDS_RECONCILIATION') THEN PERFORM ${S}.require_match(p_reason, '${REASON_RE}', 'reason code'); ELSIF p_reason IS NOT NULL THEN PERFORM ${S}.fail('INVALID_INPUT', 'a reason is only given when blocking or opening a reconciliation'); END IF;
   -- the ticket travels only with AUTHORIZED, and only if it is Authority's ticket FOR THIS ACTION at THIS enforcement point
   IF p_to = 'AUTHORIZED' THEN
@@ -573,6 +653,10 @@ BEGIN
     IF p_ticket->>'actionId' IS DISTINCT FROM d.action_id THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket is not for this action id'); END IF;
     IF p_ticket->>'enforcementPointId' IS DISTINCT FROM (SELECT c.enforcement_point_id FROM ${S}.config c) THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket is for another enforcement point'); END IF;
     IF coalesce(p_ticket->>'capabilityId', '') = '' OR coalesce(p_ticket->>'agentId', '') = '' OR coalesce(p_ticket->>'fingerprint', '') = '' THEN PERFORM ${S}.fail('INVALID_TICKET', 'the ticket lacks its capability, agent or fingerprint'); END IF;
+    -- the ticket must say the same as the database: the agent of the registered action, the expiry and the decision sequence it is stored with
+    IF p_ticket->>'agentId' IS DISTINCT FROM (SELECT (a.action_text::pg_catalog.jsonb)->>'agentId' FROM ${S}.actions a WHERE a.run_id = d.run_id AND a.action_digest = d.action_digest) THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket is for another agent than the registered action'); END IF;
+    IF NOT pg_catalog.pg_input_is_valid(p_ticket->>'expiresAt', 'pg_catalog.timestamptz') OR (p_ticket->>'expiresAt')::pg_catalog.timestamptz <> p_ticket_expires THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket expiry is not the one stored'); END IF;
+    IF NOT pg_catalog.pg_input_is_valid(p_ticket->>'decisionSequence', 'pg_catalog.int8') OR (p_ticket->>'decisionSequence')::pg_catalog.int8 <> p_decision_sequence THEN PERFORM ${S}.fail('TICKET_MISMATCH', 'the ticket decision sequence is not the one stored'); END IF;
     IF p_ticket_expires <= pg_catalog.clock_timestamp() THEN PERFORM ${S}.fail('TICKET_EXPIRED', 'the ticket has already expired'); END IF;
   ELSIF p_ticket IS NOT NULL OR p_ticket_expires IS NOT NULL OR p_decision_sequence IS NOT NULL THEN
     PERFORM ${S}.fail('INVALID_INPUT', 'a ticket is only given with AUTHORIZED');
@@ -590,11 +674,11 @@ BEGIN
       WHEN 'REDEEM_UNKNOWN' THEN s.kind = 'REDEEM' AND s.phase = 'RESULT' AND s.outcome = 'UNKNOWN'
       WHEN 'REDEEMED_BLOCKED' THEN s.kind = 'GATE' AND s.phase = 'OBSERVATION' AND s.detail->>'verdict' = 'BLOCKED'
       WHEN 'EFFECT_STARTED' THEN s.kind = 'EFFECT' AND s.phase = 'INTENT'
-      WHEN 'EFFECT_CONFIRMED' THEN s.kind = 'EFFECT' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK'
+      WHEN 'EFFECT_CONFIRMED' THEN (s.kind = 'EFFECT' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK') OR (s.kind = 'EFFECT_LOOKUP' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK' AND coalesce(s.detail->>'receipt', '') <> '')
       WHEN 'EFFECT_REFUSED' THEN s.kind = 'EFFECT' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_REFUSED'
-      WHEN 'EFFECT_UNCERTAIN' THEN s.kind = 'EFFECT' AND ((s.phase = 'RESULT' AND s.outcome = 'UNKNOWN') OR s.phase = 'INTENT')
+      WHEN 'EFFECT_UNCERTAIN' THEN (s.kind = 'EFFECT' OR s.kind = 'EFFECT_LOOKUP') AND s.phase = 'RESULT' AND s.outcome = 'UNKNOWN'
       WHEN 'REPORTED' THEN s.kind = 'REPORT' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK'
-      WHEN 'DONE' THEN s.kind = 'OUTBOX_MARK' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK' AND s.detail->>'action' = 'DISPATCHED'
+      WHEN 'DONE' THEN s.kind = 'DISPATCH_MARK' AND s.phase = 'RESULT' AND s.outcome = 'DEFINITE_OK'
       ELSE false END;
     IF NOT v_ok THEN PERFORM ${S}.fail('NO_EVIDENCE', 'the last step does not justify ' || d.state || ' -> ' || p_to); END IF;
     v_ep := s.seq::pg_catalog.text;
@@ -639,6 +723,7 @@ RETURNS TABLE (out_generation integer, out_action_id text) LANGUAGE plpgsql SECU
 DECLARE
   d ${S}.deliveries%ROWTYPE;
   v_new pg_catalog.text;
+  v_blocker pg_catalog.text;
 BEGIN
   PERFORM ${S}.require_read_committed();
   PERFORM ${S}.require_match(p_event, '${EVENT_RE}', 'event id');
@@ -650,10 +735,9 @@ BEGIN
   IF d.state NOT IN ('BLOCKED', 'NEEDS_RECONCILIATION') THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'a new generation starts from BLOCKED or NEEDS_RECONCILIATION'); END IF;
   IF d.state = 'BLOCKED' AND d.block_reason <> 'TICKET_EXHAUSTED' THEN PERFORM ${S}.fail('ILLEGAL_TRANSITION', 'only a delivery blocked for TICKET_EXHAUSTED may start a new generation'); END IF;
   IF d.claim_epoch > 0 AND NOT d.claim_released AND d.lease_expires_at > pg_catalog.clock_timestamp() THEN PERFORM ${S}.fail('CLAIM_HELD', 'a worker holds a live claim on this delivery'); END IF;
-  -- NEVER on the mere absence of a redemption event: a journal observation that ESTABLISHED the absence (freshness, completeness, continuity: design section 6.1) must be on record for this generation
-  IF NOT EXISTS (SELECT 1 FROM ${S}.steps s WHERE s.event_id = p_event AND s.generation = d.generation AND s.kind = 'JOURNAL_OBSERVATION' AND s.detail->>'verdict' = 'ABSENT_ESTABLISHED') THEN
-    PERFORM ${S}.fail('NON_REDEMPTION_NOT_ESTABLISHED', 'no journal observation established the absence of a redemption for this generation');
-  END IF;
+  -- NEVER on the mere absence of a redemption event, and never after a redemption or an effect: see generation_blockers (one definition, also enforced by the guard trigger)
+  v_blocker := ${S}.generation_blockers(p_event);
+  IF v_blocker IS NOT NULL THEN PERFORM ${S}.fail(v_blocker, 'a new generation is refused: ' || v_blocker); END IF;
   IF d.generation >= 2147483647 THEN PERFORM ${S}.fail('INVALID_INPUT', 'generation overflow'); END IF;
   v_new := ${S}.derive_action_id(d.run_id, d.action_digest, d.generation + 1);
   INSERT INTO ${S}.generations (event_id, generation, previous_action_id, new_action_id, decided_by, reason, evidence) VALUES (p_event, d.generation + 1, d.action_id, v_new, p_actor, p_reason, p_evidence);
